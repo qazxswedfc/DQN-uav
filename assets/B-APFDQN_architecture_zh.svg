@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#f8fafc"/>
+      <stop offset="100%" style="stop-color:#e8eef5"/>
+    </linearGradient>
+    <linearGradient id="layer1" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" style="stop-color:#3b82f6"/>
+      <stop offset="100%" style="stop-color:#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="layer2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" style="stop-color:#8b5cf6"/>
+      <stop offset="100%" style="stop-color:#6d28d9"/>
+    </linearGradient>
+    <linearGradient id="layer3" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" style="stop-color:#10b981"/>
+      <stop offset="100%" style="stop-color:#047857"/>
+    </linearGradient>
+    <linearGradient id="replayGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#f59e0b"/>
+      <stop offset="100%" style="stop-color:#d97706"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1e293b" flood-opacity="0.12"/>
+    </filter>
+    <filter id="shadowStrong" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1e293b" flood-opacity="0.18"/>
+    </filter>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+      <polygon points="0 0, 10 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowGray" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+      <polygon points="0 0, 10 3, 0 6" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="680" fill="url(#bgGrad)"/>
+  <rect x="24" y="16" width="1152" height="648" fill="#ffffff" rx="16" filter="url(#shadowStrong)" opacity="0.95"/>
+  <text x="600" y="52" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="22" font-weight="700" fill="#0f172a">B-APFDQN &#26080;&#20154;&#26426;&#36335;&#24452;&#35268;&#21010;&#34701;&#21512;&#26550;&#26500;</text>
+  <text x="600" y="76" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" fill="#64748b">PSO &#20840;&#23616; + DQN + &#32463;&#39564;&#24341;&#23548; + &#20915;&#31574;&#34701;&#21512;</text>
+  <rect x="48" y="96" width="280" height="28" rx="6" fill="url(#layer1)"/>
+  <text x="188" y="115" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" font-weight="600" fill="#ffffff">&#19968;&#12289;&#35201;&#32032;&#26500;&#24314;&#23618;</text>
+  <rect x="360" y="96" width="480" height="28" rx="6" fill="url(#layer2)"/>
+  <text x="600" y="115" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" font-weight="600" fill="#ffffff">&#20108;&#12289;&#31639;&#27861;&#26680;&#24515;&#65288;&#35757;&#32451;&#65289;</text>
+  <rect x="872" y="96" width="280" height="28" rx="6" fill="url(#layer3)"/>
+  <text x="1012" y="115" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" font-weight="600" fill="#ffffff">&#19977;&#12289;&#24212;&#29992;&#19982;&#34701;&#21512;</text>
+  <g filter="url(#shadow)">
+    <rect x="48" y="136" width="280" height="200" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="2"/>
+  </g>
+  <text x="188" y="162" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#1e40af">&#29615;&#22659;&#19982;&#24863;&#30693;</text>
+  <rect x="64" y="174" width="248" height="36" rx="8" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="188" y="196" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" fill="#334155">&#38556;&#30861; / &#36793;&#30028; / &#39118;&#20917; / UAV</text>
+  <text x="188" y="228" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1e3a8a">&#29366;&#24577; s&#65288;&#25193;&#23637;&#65289;</text>
+  <rect x="64" y="236" width="248" height="48" rx="8" fill="#dbeafe" stroke="#60a5fa"/>
+  <text x="188" y="254" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#1e3a8a">&#22352;&#26631;&#12289;&#23041;&#32961;&#12289;&#30456;&#23545;&#20449;&#24687;</text>
+  <text x="188" y="270" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#1d4ed8" font-weight="600">PSO &#26368;&#20248;&#36335;&#24452;&#29305;&#24449;</text>
+  <text x="188" y="296" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#1e3a8a">&#22870;&#21169; r</text>
+  <rect x="64" y="302" width="248" height="26" rx="8" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="188" y="319" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#334155">&#36317;&#31163;&#33021;&#32791;&#23041;&#32961; + PSO &#39033;</text>
+  <g filter="url(#shadow)">
+    <rect x="360" y="136" width="148" height="200" rx="12" fill="#faf5ff" stroke="#8b5cf6" stroke-width="2"/>
+  </g>
+  <text x="434" y="160" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#5b21b6">ADW-PSO</text>
+  <rect x="372" y="170" width="124" height="52" rx="8" fill="#ede9fe" stroke="#a78bfa"/>
+  <text x="434" y="190" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#4c1d95">&#20248;&#36136;&#33322;&#36857;&#21306;&#22495;</text>
+  <text x="434" y="206" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#4c1d95">&#36335;&#24452;&#35780;&#20215;</text>
+  <rect x="372" y="230" width="124" height="44" rx="8" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="434" y="248" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#5b21b6">&#20840;&#23616;&#36335;&#24452;</text>
+  <text x="434" y="262" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#64748b">waypoints + &#36866;&#24212;&#24230;&#20998;&#23618;</text>
+  <rect x="372" y="282" width="124" height="46" rx="8" fill="#ddd6fe" stroke="#8b5cf6"/>
+  <text x="434" y="300" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#5b21b6">&#36755;&#20986;&#33267;&#29366;&#24577;/&#22870;&#21169;</text>
+  <text x="434" y="314" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#5b21b6">&#36755;&#20986;&#33267; PRE &#31034;&#33539;</text>
+  <g filter="url(#shadow)">
+    <rect x="526" y="136" width="148" height="200" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="2"/>
+  </g>
+  <text x="600" y="160" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#b45309">&#32463;&#39564;&#22238;&#25918;&#27744;</text>
+  <rect x="538" y="170" width="124" height="40" rx="8" fill="url(#replayGrad)" opacity="0.9"/>
+  <text x="600" y="188" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#ffffff">PSO &#24341;&#23548; PRE</text>
+  <text x="600" y="202" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#fef3c7">&#39640;&#20248;&#20808;&#32423;&#31034;&#33539;</text>
+  <rect x="538" y="218" width="124" height="40" rx="8" fill="#ffffff" stroke="#fcd34d"/>
+  <text x="600" y="236" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#92400e">DQN &#33258;&#20027;&#25506;&#32034;&#32463;&#39564;</text>
+  <rect x="538" y="266" width="124" height="62" rx="8" fill="#fff7ed" stroke="#fb923c"/>
+  <text x="600" y="284" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#9a3412">&#20248;&#20808;&#32463;&#39564;&#37319;&#26679;</text>
+  <text x="600" y="298" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#9a3412">TD &#35823;&#24046;&#26356;&#26032;&#20248;&#20808;&#32423;</text>
+  <text x="600" y="316" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#64748b">&#65288;PER &#24605;&#24819;&#65289;</text>
+  <g filter="url(#shadow)">
+    <rect x="692" y="136" width="148" height="200" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  </g>
+  <text x="766" y="160" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#047857">DQN &#27169;&#22359;</text>
+  <rect x="704" y="170" width="124" height="36" rx="8" fill="#d1fae5" stroke="#34d399"/>
+  <text x="766" y="192" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#065f46">Q &#32593;&#32476;</text>
+  <rect x="704" y="212" width="124" height="36" rx="8" fill="#ffffff" stroke="#6ee7b7"/>
+  <text x="766" y="234" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#065f46">&#30446;&#26631; Q &#32593;&#32476;</text>
+  <rect x="704" y="254" width="124" height="36" rx="8" fill="#ecfdf5" stroke="#10b981"/>
+  <text x="766" y="276" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#047857">MSE&#65288;TD&#65289;&#25439;&#22833;</text>
+  <rect x="704" y="296" width="124" height="32" rx="8" fill="#a7f3d0" stroke="#059669"/>
+  <text x="766" y="315" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" font-weight="600" fill="#064e3b">Adam &#20248;&#21270;</text>
+  <path d="M 328 220 L 352 220" stroke="#2563eb" stroke-width="2.5" fill="none" marker-end="url(#arrowBlue)"/>
+  <text x="338" y="212" font-family="sans-serif" font-size="9" fill="#2563eb">s,r</text>
+  <path d="M 508 220 L 520 220" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#arrowGray)"/>
+  <path d="M 674 220 L 686 220" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#arrowGray)"/>
+  <path d="M 434 250 Q 480 310 538 250" stroke="#8b5cf6" stroke-width="2" fill="none" marker-end="url(#arrowGray)"/>
+  <text x="480" y="308" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#7c3aed">&#31034;&#33539;&#22238;&#25918;</text>
+  <g filter="url(#shadow)">
+    <rect x="872" y="136" width="280" height="200" rx="12" fill="#f0fdf4" stroke="#059669" stroke-width="2" stroke-dasharray="6 4"/>
+  </g>
+  <text x="1012" y="162" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#047857">&#23454;&#26102;&#34701;&#21512;&#20915;&#31574;</text>
+  <rect x="888" y="176" width="248" height="56" rx="10" fill="#ffffff" stroke="#34d399" stroke-width="1.5"/>
+  <text x="1012" y="198" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#065f46">&#21160;&#20316;&#34701;&#21512;&#21333;&#20803;</text>
+  <text x="1012" y="216" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">Q &#24815;&#24615; &#19982; PSO/APF &#24314;&#35758;</text>
+  <rect x="888" y="240" width="248" height="56" rx="10" fill="#ecfdf5" stroke="#10b981"/>
+  <text x="1012" y="262" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#047857">&#20915;&#31574;&#20462;&#27491;&#27169;&#22359;</text>
+  <text x="1012" y="280" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">&#35282;&#24230;&#30456;&#20284;&#24230;&#19982;&#23433;&#20840;&#35268;&#21017;</text>
+  <rect x="888" y="304" width="248" height="24" rx="6" fill="#047857"/>
+  <text x="1012" y="320" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="600" fill="#ffffff">&#39134;&#34892;&#21160;&#20316;&#36755;&#20986;</text>
+  <path d="M 840 200 L 868 200" stroke="#059669" stroke-width="2.5" fill="none" marker-end="url(#arrowBlue)"/>
+  <path d="M 766 136 L 766 120 L 1012 120 L 1012 132" stroke="#8b5cf6" stroke-width="1.5" fill="none" stroke-dasharray="4 3" opacity="0.8"/>
+  <text x="890" y="112" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="9" fill="#6d28d9">PSO &#21183;&#22330;&#33267;&#34701;&#21512;</text>
+  <rect x="48" y="356" width="1104" height="100" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="600" y="382" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="12" font-weight="700" fill="#334155">&#35757;&#32451;&#38381;&#29615;&#65288;&#21333;&#27493;&#65289;</text>
+  <g font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" fill="#475569">
+    <rect x="68" y="392" width="100" height="52" rx="8" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="118" y="418" text-anchor="middle" font-size="10" fill="#0369a1">s_t</text>
+    <text x="118" y="434" text-anchor="middle" font-size="9" fill="#64748b">&#29366;&#24577;</text>
+    <text x="188" y="422" font-size="18" fill="#94a3b8">-&gt;</text>
+    <rect x="210" y="392" width="120" height="52" rx="8" fill="#ede9fe" stroke="#7c3aed"/>
+    <text x="270" y="418" text-anchor="middle" font-size="10" fill="#5b21b6">a_t &#34701;&#21512;</text>
+    <text x="270" y="434" text-anchor="middle" font-size="9" fill="#64748b">epsilon-greedy + &#24341;&#23548;</text>
+    <text x="352" y="422" font-size="18" fill="#94a3b8">-&gt;</text>
+    <rect x="374" y="392" width="120" height="52" rx="8" fill="#fef3c7" stroke="#d97706"/>
+    <text x="434" y="418" text-anchor="middle" font-size="10" fill="#92400e">&#29615;&#22659; step</text>
+    <text x="434" y="434" text-anchor="middle" font-size="9" fill="#64748b">r_t , s_{t+1}</text>
+    <text x="516" y="422" font-size="18" fill="#94a3b8">-&gt;</text>
+    <rect x="538" y="392" width="140" height="52" rx="8" fill="#ffedd5" stroke="#ea580c"/>
+    <text x="608" y="418" text-anchor="middle" font-size="10" fill="#9a3412">&#20837;&#24211;</text>
+    <text x="608" y="434" text-anchor="middle" font-size="9" fill="#64748b">&#33258;&#20027; + &#21487;&#36873; PRE</text>
+    <text x="698" y="422" font-size="18" fill="#94a3b8">-&gt;</text>
+    <rect x="720" y="392" width="140" height="52" rx="8" fill="#d1fae5" stroke="#059669"/>
+    <text x="790" y="418" text-anchor="middle" font-size="10" fill="#047857">&#23567;&#25209;&#37327; TD</text>
+    <text x="790" y="434" text-anchor="middle" font-size="9" fill="#64748b">&#26356;&#26032;&#20248;&#20808;&#32423;</text>
+    <text x="882" y="422" font-size="18" fill="#94a3b8">-&gt;</text>
+    <rect x="904" y="392" width="228" height="52" rx="8" fill="#e2e8f0" stroke="#64748b"/>
+    <text x="1018" y="418" text-anchor="middle" font-size="10" fill="#334155">&#30446;&#26631;&#32593;&#32476;&#21516;&#27493;</text>
+    <text x="1018" y="434" text-anchor="middle" font-size="9" fill="#64748b">theta- &lt;- theta</text>
+  </g>
+  <rect x="48" y="472" width="1104" height="88" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="72" y="496" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="11" font-weight="700" fill="#0f172a">&#22270;&#20363;</text>
+  <circle cx="88" cy="518" r="5" fill="#3b82f6"/>
+  <text x="100" y="522" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">&#35201;&#32032;&#19982;&#29366;&#24577;&#22870;&#21169;</text>
+  <circle cx="280" cy="518" r="5" fill="#8b5cf6"/>
+  <text x="292" y="522" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">PSO &#20840;&#23616;&#19982;&#20998;&#23618;</text>
+  <circle cx="500" cy="518" r="5" fill="#f59e0b"/>
+  <text x="512" y="522" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">&#22238;&#25918;&#65306;PRE + &#33258;&#20027;</text>
+  <circle cx="730" cy="518" r="5" fill="#10b981"/>
+  <text x="742" y="522" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#475569">DQN &#20540;&#20989;&#25968;&#23398;&#20064;</text>
+  <text x="72" y="546" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#64748b">&#25554;&#20837; PPT&#65306;&#25554;&#20837;&#22270;&#29255;&#65292;&#36873;&#25321;&#26412; SVG&#12290;&#20013;&#25991;&#29256;&#20351;&#29992;&#25968;&#23383;&#23454;&#20307;&#36991;&#20813;&#32534;&#30721;&#38169;&#35823;&#12290;</text>
+  <text x="600" y="658" text-anchor="middle" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="10" fill="#94a3b8">B-APFDQN &#26550;&#26500;&#22270;&#65288;&#32452;&#20250;&#65289;</text>
+</svg>

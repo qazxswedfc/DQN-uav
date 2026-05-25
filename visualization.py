@@ -1,3 +1,18 @@
+"""
+训练与路径相关的 Matplotlib 可视化。
+
+功能概述
+--------
+- ``plot_compare_3d``：在柱体障碍场景中绘制 PSO 与 DQN 路径及指标文本。
+- ``plot_training_curves``：回报、成功率与 Q 值等训练过程曲线。
+- ``plot_iteration_curves`` / ``print_iteration_summary``：PSO 迭代过程展示（主程序中可选）。
+
+实现说明
+--------
+- 使用 ``mpl_toolkits.mplot3d`` 绘制障碍帽与路径；部分辅助函数用于圆柱网格与告警标记。
+
+依赖：``numpy``、``matplotlib``。
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
@@ -5,7 +20,7 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from matplotlib.patches import Rectangle, Circle
 
 
-"绘制柱状障碍物"
+# ── 内部辅助（供旧代码兼容性，不在主绘图中调用）────────────────
 def _draw_cylinder_3d(ax, c, color):
     cx, cy, r = c["cx"], c["cy"], c["r"]
     z0, z1    = c["z_min"], c["z_max"]
@@ -15,8 +30,6 @@ def _draw_cylinder_3d(ax, c, color):
     X = cx + r * np.cos(Theta)
     Y = cy + r * np.sin(Theta)
     ax.plot_surface(X, Y, Z, color=color, alpha=0.38, linewidth=0)
-
-    # 顶/底封盖
     for z_cap in [z0, z1]:
         ct  = np.linspace(0, 2 * np.pi, 60)
         cpx = cx + r * np.cos(ct)
@@ -28,9 +41,8 @@ def _draw_cylinder_3d(ax, c, color):
         ax.add_collection3d(cap)
         ax.plot(cpx, cpy, cpz, color=color, lw=0.8, alpha=0.7)
 
-"标记擦边点"
+
 def _mark_warn_3d(ax, path, cylinders):
-    """标注擦边最近点"""
     for i, c in enumerate(cylinders):
         cx, cy, r = c["cx"], c["cy"], c["r"]
         z0, z1    = c["z_min"], c["z_max"]
@@ -50,235 +62,375 @@ def _mark_warn_3d(ax, path, cylinders):
                 ha='center', fontweight='bold')
 
 
-def _draw_xy_shadow_on_3d(ax3d, path: np.ndarray, z_plane: float, *,
-                          color: str, lw: float = 1.6, alpha: float = 0.35,
-                          ls: str = ':'):
-    """在 3D 图底面叠加路径的 XY 投影“影子线”。
-
-    目的：让 3D 视图在观感上与 XY 俯视图对齐，减少透视/深度排序造成的误判。
-    """
+def _draw_xy_shadow_on_3d(ax3d, path, z_plane, *, color, lw=1.6, alpha=0.35, ls=':'):
     if path is None or len(path) == 0:
         return
-    px = path[:, 0]
-    py = path[:, 1]
-    pz = np.full_like(px, float(z_plane))
-    ax3d.plot(px, py, pz, color=color, lw=lw, alpha=alpha, ls=ls, zorder=1)
+    ax3d.plot(path[:, 0], path[:, 1],
+              np.full(len(path), float(z_plane)),
+              color=color, lw=lw, alpha=alpha, ls=ls, zorder=1)
 
 
 # ─────────────────────────────────────────────────────────────────
-# 主函数1：三视图对比（基于原可用函数扩展）
+# 路径颜色（与参考论文图风格一致）
 # ─────────────────────────────────────────────────────────────────
-_CYL_COLORS = ['#E74C3C', '#3498DB', '#F39C12', '#27AE60', '#9B59B6']
+_CYL_COLOR     = '#7FB3D3'   # 障碍物统一灰蓝
+_COL_PSO       = '#1A1A1A'   # PSO：近黑
+_COL_DQN       = '#E74C3C'   # ADWPSO-DQN：红色
+_COL_BASELINE  = '#0B3D91'   # Vanilla DQN 基线：深蓝色（与障碍灰蓝、ADWPSO 红区分）
 
 _PATH_STYLES = {
-    "PSO":      dict(color='#8E44AD', lw=2.2, ls='-',  alpha=0.95),
-    "B-APFDQN": dict(color='#C0392B', lw=2.0, ls='--', alpha=0.88),
+    "PSO":        dict(color=_COL_PSO,      lw=2.2, ls='-', alpha=0.92),
+    "ADWPSO_DQN": dict(color=_COL_DQN,      lw=2.2, ls='-', alpha=0.92),
+    "BASELINE_DQN": dict(color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95),
 }
-_FALLBACK = ['#2980B9', '#27AE60', '#E67E22', '#D35400']
 
-"绘制路径"
+
+# ─────────────────────────────────────────────────────────────────
+# 主绘图函数：单 3D 视图 + 统一障碍色 + 两条实线路径 + 指标表格
+# ─────────────────────────────────────────────────────────────────
 def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
                     dqn_path: np.ndarray = None, dqn_metrics: dict = None,
+                    baseline_dqn_path: np.ndarray = None,
+                    baseline_dqn_metrics: dict = None,
                     show_xy_shadow: bool = True,
                     ortho: bool = False,
                     view_mode: str = "perspective"):
     """
-    必传：pso_path (np.ndarray, shape N×3)，pso_metrics (dict)
-    可选：dqn_path, dqn_metrics —— 不传则只画PSO
-    起终点从 env.start / env.goal 读取（与原函数一致）
+    三路路径对比图：PSO / ADWPSO-DQN（融合版 K2）/ 基础 DQN（K1 消融臂）。
+    baseline_dqn_path / baseline_dqn_metrics：纯 DQN 对比路径，可选。
     """
-    # ── 读取起终点（与原函数完全一致的方式）─────────────────────
-    sx, sy, sz = env.start   # 如果原函数能工作，这里就没问题
+    sx, sy, sz = env.start
     gx, gy, gz = env.goal
+    xmin = getattr(env, 'x_min', 0);  xmax = getattr(env, 'x_max', 100)
+    ymin = getattr(env, 'y_min', 0);  ymax = getattr(env, 'y_max', 100)
+    zmin = getattr(env, 'z_min', 0);  zmax = getattr(env, 'z_max', 100)
 
-    # ── 布局：左3D + 右上俯视XY + 右下侧视XZ ────────────────────
-    fig = plt.figure(figsize=(17, 7))
-    ax3d  = fig.add_subplot(1, 3, 1, projection='3d')
-    ax_xy = fig.add_subplot(1, 3, 2)
-    ax_xz = fig.add_subplot(1, 3, 3)
-    fig.suptitle("Path Comparison in the Same 3D Cylindrical Environment",
-                 fontsize=13, fontweight='bold')
+    # ── 画布 ─────────────────────────────────────────────────────
+    fig = plt.figure(figsize=(10, 8.5))
+    fig.patch.set_facecolor('white')
+    ax  = fig.add_subplot(111, projection='3d')
+    ax.set_facecolor('white')
 
-    # ══════════════════════════════════════════════════════════════
-    # 1) 障碍物
-    # ══════════════════════════════════════════════════════════════
+    # ── 障碍物：统一灰蓝，和参考图一致 ───────────────────────────
     for idx, c in enumerate(env.cylinders):
-        col        = _CYL_COLORS[idx % len(_CYL_COLORS)]
-        cx, cy, r  = c["cx"], c["cy"], c["r"]
-        z0, z1     = c["z_min"], c["z_max"]
+        cx, cy, r = c["cx"], c["cy"], c["r"]
+        z0, z1    = c["z_min"], c["z_max"]
 
-        # 3D
-        _draw_cylinder_3d(ax3d, c, col)
-        ax3d.text(cx, cy, z1+2, f"Obs{idx+1}", fontsize=7,
-                  color=col, ha='center', fontweight='bold')
+        theta = np.linspace(0, 2 * np.pi, 50)
+        z_    = np.linspace(z0, z1, 20)
+        T, Z  = np.meshgrid(theta, z_)
+        X = cx + r * np.cos(T)
+        Y = cy + r * np.sin(T)
+        ax.plot_surface(X, Y, Z, color=_CYL_COLOR, alpha=0.30,
+                        linewidth=0, antialiased=True)
 
-        # 俯视 XY：圆形
-        circle = Circle((cx, cy), r, color=col, alpha=0.38, zorder=2)
-        ax_xy.add_patch(circle)
-        t_ = np.linspace(0, 2*np.pi, 80)
-        ax_xy.plot(cx+r*np.cos(t_), cy+r*np.sin(t_),
-                   color=col, lw=1.2, alpha=0.85, zorder=3)
-        ax_xy.text(cx, cy, f"Obs{idx+1}", ha='center', va='center',
-                   fontsize=7, color='white', fontweight='bold', zorder=4)
+        # 顶盖
+        ct  = np.linspace(0, 2 * np.pi, 60)
+        cpx = cx + r * np.cos(ct)
+        cpy = cy + r * np.sin(ct)
+        cap = Poly3DCollection(
+            [list(zip(cpx, cpy, np.full_like(cpx, z1)))],
+            alpha=0.22, linewidth=0, facecolor=_CYL_COLOR)
+        ax.add_collection3d(cap)
 
-        # 侧视 XZ：矩形
-        rect = Rectangle((cx-r, z0), 2*r, z1-z0,
-                          color=col, alpha=0.30, zorder=2)
-        ax_xz.add_patch(rect)
-        ax_xz.plot([cx-r, cx+r, cx+r, cx-r, cx-r],
-                   [z0,   z0,   z1,   z1,   z0],
-                   color=col, lw=1.2, alpha=0.85, zorder=3)
-        ax_xz.text(cx, (z0+z1)/2, f"Obs{idx+1}", ha='center', va='center',
-                   fontsize=7, color='white', fontweight='bold', zorder=4)
+        # 轮廓线（增强立体感）
+        ax.plot(cpx, cpy, np.full_like(cpx, z1),
+                color=_CYL_COLOR, lw=0.9, alpha=0.55)
+        ax.plot(cpx, cpy, np.full_like(cpx, z0),
+                color=_CYL_COLOR, lw=0.9, alpha=0.55)
 
-    # ══════════════════════════════════════════════════════════════
-    # 2) 路径（与原函数相同的索引方式）
-    # ══════════════════════════════════════════════════════════════
-    # 3D 底面影子线的 z 平面：略高于 z_min，避免与底盖完全重合
-    z_shadow = float(getattr(env, 'z_min', 0.0))
-    z_shadow = z_shadow + 1e-3 * (float(getattr(env, 'z_max', z_shadow + 1.0)) - z_shadow)
+    # ── 底面投影（浅色参考，可选）────────────────────────────────
+    if show_xy_shadow:
+        if pso_path is not None and len(pso_path) > 0:
+            ax.plot(pso_path[:, 0], pso_path[:, 1],
+                    np.full(len(pso_path), float(zmin)),
+                    color=_COL_PSO, lw=1.0, alpha=0.18, zorder=1)
+        if dqn_path is not None and len(dqn_path) > 0:
+            ax.plot(dqn_path[:, 0], dqn_path[:, 1],
+                    np.full(len(dqn_path), float(zmin)),
+                    color=_COL_DQN, lw=1.0, alpha=0.18, zorder=1)
+        if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
+            ax.plot(baseline_dqn_path[:, 0], baseline_dqn_path[:, 1],
+                    np.full(len(baseline_dqn_path), float(zmin)),
+                    color=_COL_BASELINE, lw=1.0, alpha=0.15, zorder=1)
 
-    # ── PSO ──────────────────────────────────────────────────────
+    # ── PSO 路径：实线 ───────────────────────────────────────────
     if pso_path is not None and len(pso_path) > 0:
         px, py, pz = pso_path[:, 0], pso_path[:, 1], pso_path[:, 2]
+        ax.plot(px, py, pz,
+                color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
+                label="PSO", zorder=5)
+        ax.scatter(px, py, pz,
+                   color=_COL_PSO, s=16, zorder=6, alpha=0.65)
 
-        # 3D渐变色
-        n_seg = len(px) - 1
-        cmap  = plt.cm.plasma
-        norm  = mcolors.Normalize(0, n_seg)
-        for i in range(n_seg):
-            ax3d.plot(px[i:i+2], py[i:i+2], pz[i:i+2],
-                      color=cmap(norm(i)), lw=2.2, alpha=0.95,
-                      solid_capstyle='round')
-        # 色条
-        sm = plt.cm.ScalarMappable(cmap=cmap, norm=mcolors.Normalize(0, 1))
-        sm.set_array([])
-        cb = fig.colorbar(sm, ax=ax3d, shrink=0.30, pad=0.02)
-        cb.set_ticks([0, 0.5, 1]); cb.set_ticklabels(['Start','Mid','Goal'])
-        cb.set_label('PSO Progress', fontsize=7)
-        # 图例代理
-        from matplotlib.lines import Line2D
-        pso_proxy = Line2D([0], [0], color=cmap(0.5), lw=2.2, label='PSO Path')
+    # ── Vanilla DQN 基线路径：深蓝色实线 ─────────────────────────
+    if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
+        bx, by, bz = baseline_dqn_path[:, 0], baseline_dqn_path[:, 1], baseline_dqn_path[:, 2]
+        ax.plot(bx, by, bz,
+                color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95,
+                label="Vanilla DQN", zorder=5)
 
-        # 2D投影（单色）
-        col_pso = _PATH_STYLES["PSO"]["color"]
-        if show_xy_shadow:
-            _draw_xy_shadow_on_3d(ax3d, pso_path, z_shadow, color=col_pso)
-        ax_xy.plot(px, py, color=col_pso, lw=2.0, ls='-',
-                   alpha=0.90, label='PSO Path', zorder=5)
-        ax_xz.plot(px, pz, color=col_pso, lw=2.0, ls='-',
-                   alpha=0.90, label='PSO Path', zorder=5)
-
-        # 擦边标注
-        _mark_warn_3d(ax3d, pso_path, env.cylinders)
-
-    # ── DQN（可选）──────────────────────────────────────────────��
+    # ── ADWPSO-DQN 路径（K2）：红色实线 ─────────────────────────
     if dqn_path is not None and len(dqn_path) > 0:
-        dx, dy, dz = dqn_path[:, 0], dqn_path[:, 1], dqn_path[:, 2]
-        col_dqn = _PATH_STYLES["B-APFDQN"]["color"]
-        if show_xy_shadow:
-            _draw_xy_shadow_on_3d(ax3d, dqn_path, z_shadow, color=col_dqn, ls='--', alpha=0.28)
-        ax3d.plot(dx, dy, dz, color=col_dqn, lw=2.0, ls='--',
-                  alpha=0.88, label='B-APFDQN Path', zorder=5)
-        ax_xy.plot(dx, dy, color=col_dqn, lw=2.0, ls='--',
-                   alpha=0.88, label='B-APFDQN Path', zorder=5)
-        ax_xz.plot(dx, dz, color=col_dqn, lw=2.0, ls='--',
-                   alpha=0.88, label='B-APFDQN Path', zorder=5)
+        dx_, dy_, dz_ = dqn_path[:, 0], dqn_path[:, 1], dqn_path[:, 2]
+        ax.plot(dx_, dy_, dz_,
+                color=_COL_DQN, lw=2.2, ls='-', alpha=0.92,
+                label="ADWPSO-DQN", zorder=6)
 
-    # ══════════════════════════════════════════════════════════════
-    # 3) 起终点
-    # ══════════════════════════════════════════════════════════════
-    # 3D
-    ax3d.scatter(sx, sy, sz, s=100, c='#2ECC71', marker='o',
-                 zorder=10, label='Start', edgecolors='white', linewidths=1.5)
-    ax3d.scatter(gx, gy, gz, s=120, c='#E74C3C', marker='*',
-                 zorder=10, label='Goal',  edgecolors='white', linewidths=1.0)
-    # 俯视
-    ax_xy.scatter(sx, sy, s=100, c='#2ECC71', marker='o',
-                  zorder=10, label='Start', edgecolors='white', linewidths=1.5)
-    ax_xy.scatter(gx, gy, s=120, c='#E74C3C', marker='*',
-                  zorder=10, label='Goal',  edgecolors='white', linewidths=1.0)
-    # 侧视
-    ax_xz.scatter(sx, sz, s=100, c='#2ECC71', marker='o',
-                  zorder=10, label='Start', edgecolors='white', linewidths=1.5)
-    ax_xz.scatter(gx, gz, s=120, c='#E74C3C', marker='*',
-                  zorder=10, label='Goal',  edgecolors='white', linewidths=1.0)
+    # ── 起终点 ───────────────────────────────────────────────────
+    ax.scatter(sx, sy, sz, s=80,  c='#2ECC71', marker='o',
+               zorder=10, label='Start',
+               edgecolors='white', linewidths=1.2)
+    ax.scatter(gx, gy, gz, s=100, c='#E74C3C', marker='*',
+               zorder=10, label='Goal',
+               edgecolors='white', linewidths=0.8)
 
-    # ══════════════════════════════════════════════════════════════
-    # 4) 坐标轴装饰
-    # ══════════════════════════════════════════════════════════════
-    ax3d.set_xlabel("X"); ax3d.set_ylabel("Y"); ax3d.set_zlabel("Z")
-    ax3d.set_xlim(getattr(env, 'x_min', 0), getattr(env, 'x_max', 1))
-    ax3d.set_ylim(getattr(env, 'y_min', 0), getattr(env, 'y_max', 1))
-    ax3d.set_zlim(getattr(env, 'z_min', 0), getattr(env, 'z_max', 1))
+    # ── 坐标轴与外观 ─────────────────────────────────────────────
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
+    ax.set_zlim(zmin, zmax)
+    ax.set_xlabel("X", fontsize=10, labelpad=6)
+    ax.set_ylabel("Y", fontsize=10, labelpad=6)
+    ax.set_zlabel("Z", fontsize=10, labelpad=6)
+    ax.tick_params(labelsize=8)
+    ax.xaxis.pane.fill = False
+    ax.yaxis.pane.fill = False
+    ax.zaxis.pane.fill = False
+    ax.xaxis.pane.set_edgecolor('0.82')
+    ax.yaxis.pane.set_edgecolor('0.82')
+    ax.zaxis.pane.set_edgecolor('0.82')
+    ax.grid(True, alpha=0.22, linestyle='-', linewidth=0.5)
+
+    # 视角
+    if isinstance(view_mode, str) and view_mode.lower() in {"top", "topdown", "top-down"}:
+        try:
+            ax.view_init(elev=90, azim=-90)
+        except Exception:
+            pass
+    else:
+        ax.view_init(elev=22, azim=-55)
 
     if ortho:
         try:
-            ax3d.set_proj_type('ortho')
+            ax.set_proj_type('ortho')
         except Exception:
             pass
 
-    # 视角模式：兼容 main.py 里传入的 view_mode="top"
-    if isinstance(view_mode, str) and view_mode.lower() in {"top", "topdown", "top-down"}:
-        # 俯视：看向 XY 平面
-        try:
-            ax3d.view_init(elev=90, azim=-90)
-        except Exception:
-            pass
-
-    # 尽量保持 3D 盒体比例一致（matplotlib>=3.3）
     try:
-        ax3d.set_box_aspect([
-            float(getattr(env, 'x_max', 1)) - float(getattr(env, 'x_min', 0)),
-            float(getattr(env, 'y_max', 1)) - float(getattr(env, 'y_min', 0)),
-            float(getattr(env, 'z_max', 1)) - float(getattr(env, 'z_min', 0)),
-        ])
+        ax.set_box_aspect([xmax - xmin, ymax - ymin, zmax - zmin])
     except Exception:
         pass
 
+    ax.legend(loc='upper left', fontsize=10,
+              framealpha=0.88, edgecolor='0.72', fancybox=True)
 
-    ax3d.legend(loc='upper left', fontsize=8, framealpha=0.7)
-
-    ax_xy.set_xlim(env.x_min, env.x_max); ax_xy.set_ylim(env.y_min, env.y_max)
-    ax_xy.set_xlabel("X"); ax_xy.set_ylabel("Y")
-    ax_xy.set_title("Top View — XY Plane\n(obstacle avoidance in horizontal)",
-                    fontsize=10)
-    ax_xy.set_aspect('equal'); ax_xy.grid(True, alpha=0.3, ls='--')
-    ax_xy.legend(fontsize=8, loc='best')
-
-    ax_xz.set_xlim(env.x_min, env.x_max); ax_xz.set_ylim(env.z_min, env.z_max)
-    ax_xz.set_xlabel("X"); ax_xz.set_ylabel("Z")
-    ax_xz.set_title("Side View — XZ Plane\n(altitude variation vs obstacles)",
-                    fontsize=10)
-    ax_xz.set_aspect('equal'); ax_xz.grid(True, alpha=0.3, ls='--')
-    ax_xz.legend(fontsize=8, loc='best')
-
-    # ══════════════════════════════════════════════════════════════
-    # 5) 指标文本（与原函数完全一致的位置）
-    # ══════════════════════════════════════════════════════════════
-    if dqn_metrics:
-        text_dqn = "B-APFDQN\n" + "\n".join(
-            [f"{k}: {v:.3f}" if isinstance(v, float) else f"{k}: {v}"
-             for k, v in dqn_metrics.items()])
-        ax3d.text2D(1.02, 0.95, text_dqn, transform=ax3d.transAxes,
-                    fontsize=8, verticalalignment='top',
-                    bbox=dict(boxstyle='round,pad=0.3',
-                              facecolor='lightyellow', alpha=0.85))
-
+    # ── 指标对比表格（图下方）────────────────────────────────────
+    rows, cols_hdr = [], ["Algorithm", "Length", "Smooth", "Steps", "Collision"]
     if pso_metrics:
-        text_pso = "PSO\n" + "\n".join(
-            [f"{k}: {v:.3f}" if isinstance(v, float) else f"{k}: {v}"
-             for k, v in pso_metrics.items()])
-        y_pos = 0.68 if dqn_metrics else 0.95
-        ax3d.text2D(1.02, y_pos, text_pso, transform=ax3d.transAxes,
-                    fontsize=8, verticalalignment='top',
-                    bbox=dict(boxstyle='round,pad=0.3',
-                              facecolor='#EBF5FB', alpha=0.85))
+        rows.append([
+            "PSO",
+            f"{pso_metrics.get('Length', 0):.2f}",
+            f"{pso_metrics.get('Smooth', 0):.3f}",
+            str(pso_metrics.get('Steps', 0)),
+            str(pso_metrics.get('Collision', 0)),
+        ])
+    if baseline_dqn_metrics and baseline_dqn_metrics.get("Steps", 0) > 0:
+        rows.append([
+            "base DQN",
+            f"{baseline_dqn_metrics.get('Length', 0):.2f}",
+            f"{baseline_dqn_metrics.get('Smooth', 0):.3f}",
+            str(baseline_dqn_metrics.get('Steps', 0)),
+            str(baseline_dqn_metrics.get('Collision', 0)),
+        ])
+    if dqn_metrics and dqn_metrics.get("Steps", 0) > 0:
+        rows.append([
+            "ADWPSO-DQN",
+            f"{dqn_metrics.get('Length', 0):.2f}",
+            f"{dqn_metrics.get('Smooth', 0):.3f}",
+            str(dqn_metrics.get('Steps', 0)),
+            str(dqn_metrics.get('Collision', 0)),
+        ])
+    if rows:
+        n_rows = len(rows) + 1   # +1 for header
+        row_h  = 0.065
+        tbl_h  = n_rows * row_h
+        tbl = plt.table(
+            cellText=rows,
+            colLabels=cols_hdr,
+            cellLoc='center',
+            loc='bottom',
+            bbox=[0.05, -(0.06 + tbl_h), 0.90, tbl_h],
+        )
+        tbl.auto_set_font_size(False)
+        tbl.set_fontsize(9.5)
+        for (r, c), cell in tbl.get_celld().items():
+            cell.set_edgecolor('0.72')
+            if r == 0:
+                cell.set_facecolor('#D6EAF8')
+                cell.set_text_props(fontweight='bold')
+            elif rows[r - 1][0] == "PSO":
+                cell.set_facecolor('#F4F6F7')
+            elif rows[r - 1][0] == "DQN (baseline)":
+                cell.set_facecolor('#EAF4FB')   # 浅蓝——与路径色一致
+            else:
+                cell.set_facecolor('#FDEDEC')   # 浅红——ADWPSO-DQN
 
-    plt.tight_layout()
+    fig.suptitle(
+        "ADW-PSO & ADWPSO-DQN Path Planning in 3D Cylindrical Environment",
+        fontsize=12, fontweight="bold", y=1.005,
+    )
+    plt.tight_layout(rect=(0.02, 0.12, 0.98, 0.97))
     plt.show()
 
-"绘制收敛曲线"
+
+
+# ─────────────────────────────────────────────────────────────────
+# 训练曲线：奖励散点 + Q值曲线 + 成功率曲线（参考图样式）
+# ─────────────────────────────────────────────────────────────────
+def _moving_avg(data: np.ndarray, w: int) -> np.ndarray:
+    return np.convolve(data, np.ones(w) / w, mode="valid")
+
+
+def _rolling_std(data: np.ndarray, w: int) -> np.ndarray:
+    out = np.empty(len(data) - w + 1)
+    for i in range(len(out)):
+        out[i] = float(np.std(data[i : i + w], ddof=0))
+    return out
+
+
+def plot_training_curves(
+    rewards,
+    q_val_log=None,
+    success_log=None,
+    algorithm_name: str = "ADWPSO-DQN",
+    smooth_window: int = 30,
+    compare: dict = None,
+    save_path: str = None,
+):
+    """
+    绘制三条训练曲线（对应参考图风格）：
+      ① 奖励散点 + 移动平均（参考图3）
+      ② Q 值均值 ± std 色带（参考图1）
+      ③ 累积成功率（参考图2）
+
+    Parameters
+    ----------
+    rewards     : train() 返回的 rewards 列表，每项 [ep_reward, iters]
+    q_val_log   : train() 返回的 q_val_log 列表
+    success_log : train() 返回的 success_log 列表
+    compare     : 可选，格式 {"算法名": {"q": [...], "sr": [...]}, ...}
+                  用于在同一图中对比多条曲线（仿参考图1/2中多算法）
+    save_path   : 若指定，保存图片到该路径
+    """
+    ep_rewards = [r[0] for r in rewards] if rewards and isinstance(rewards[0], (list, tuple)) else list(rewards)
+    ep_rewards = np.asarray(ep_rewards, dtype=float)
+    n_ep = len(ep_rewards)
+    episodes = np.arange(1, n_ep + 1)
+
+    # 决定子图数量
+    has_q  = q_val_log  is not None and len(q_val_log)  > 0
+    has_sr = success_log is not None and len(success_log) > 0
+    ncols  = 1 + int(has_q) + int(has_sr)
+
+    fig, axes = plt.subplots(1, ncols, figsize=(6.5 * ncols, 5))
+    if ncols == 1:
+        axes = [axes]
+    fig.patch.set_facecolor("white")
+    ax_idx = 0
+
+    # ── ① 奖励曲线（散点 + 移动平均）─────────────────────────────
+    ax = axes[ax_idx]; ax_idx += 1
+    ax.scatter(episodes, ep_rewards, s=14, alpha=0.35, color="#5DADE2",
+               label="Episode Reward", zorder=2)
+    if n_ep >= smooth_window:
+        ma_r  = _moving_avg(ep_rewards, smooth_window)
+        ep_ma = episodes[smooth_window - 1:]
+        ax.plot(ep_ma, ma_r, color="#D4AC0D", lw=2.0,
+                label=f"MA-{smooth_window}", zorder=3)
+    ax.set_xlabel("Training Episode", fontsize=10)
+    ax.set_ylabel("Value", fontsize=10)
+    ax.set_title("Reward per Episode", fontsize=11, fontweight="bold")
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.22, ls="--")
+    ax.set_facecolor("white")
+
+    # ── ② Q 值曲线（均值线 + std 色带）──────────────────────────
+    if has_q:
+        ax = axes[ax_idx]; ax_idx += 1
+        # 主算法
+        q_arr = np.asarray([q if not (isinstance(q, float) and q != q) else np.nan
+                            for q in q_val_log], dtype=float)
+        valid  = ~np.isnan(q_arr)
+        q_clean = q_arr[valid]
+        ep_q    = episodes[valid]
+        if len(q_clean) >= smooth_window:
+            q_ma  = _moving_avg(q_clean, smooth_window)
+            q_std = _rolling_std(q_clean, smooth_window)
+            ep_m  = ep_q[smooth_window - 1:]
+            ax.fill_between(ep_m, q_ma - q_std, q_ma + q_std,
+                            alpha=0.25, color="#2ECC71")
+            ax.plot(ep_m, q_ma, color="#1E8449", lw=2.0, label=algorithm_name)
+        else:
+            ax.plot(ep_q, q_clean, color="#1E8449", lw=1.5, label=algorithm_name)
+
+        # 额外对比算法
+        _cmap = ["#3498DB", "#E67E22", "#9B59B6", "#E74C3C"]
+        if compare:
+            for ci, (alg, data) in enumerate(compare.items()):
+                q_c = np.asarray(data.get("q", []), dtype=float)
+                if len(q_c) == 0:
+                    continue
+                c = _cmap[ci % len(_cmap)]
+                if len(q_c) >= smooth_window:
+                    qm2 = _moving_avg(q_c, smooth_window)
+                    qs2 = _rolling_std(q_c, smooth_window)
+                    ep2 = np.arange(smooth_window, len(q_c) + 1)
+                    ax.fill_between(ep2, qm2 - qs2, qm2 + qs2, alpha=0.22, color=c)
+                    ax.plot(ep2, qm2, color=c, lw=2.0, label=alg)
+                else:
+                    ax.plot(np.arange(1, len(q_c)+1), q_c, color=c, lw=1.5, label=alg)
+
+        ax.set_xlabel("Episode", fontsize=10)
+        ax.set_ylabel("Q-Value", fontsize=10)
+        ax.set_title("Q-Value Curve", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8); ax.grid(True, alpha=0.22, ls="--")
+        ax.set_facecolor("white")
+
+    # ── ③ 累积成功率──────────────────────────────────────────────
+    if has_sr:
+        ax = axes[ax_idx]; ax_idx += 1
+        sr_arr = np.asarray(success_log, dtype=float)
+        cum_sr = np.cumsum(sr_arr) / np.arange(1, len(sr_arr) + 1)
+        ax.plot(episodes[:len(cum_sr)], cum_sr, color="#3498DB",
+                lw=2.2, label=algorithm_name)
+
+        if compare:
+            for ci, (alg, data) in enumerate(compare.items()):
+                sr_c = np.asarray(data.get("sr", []), dtype=float)
+                if len(sr_c) == 0:
+                    continue
+                cum_c = np.cumsum(sr_c) / np.arange(1, len(sr_c) + 1)
+                ax.plot(np.arange(1, len(cum_c)+1), cum_c,
+                        color=_cmap[ci % len(_cmap)], lw=2.2, label=alg)
+
+        ax.set_xlabel("Episode", fontsize=10)
+        ax.set_ylabel("Success Rate", fontsize=10)
+        ax.set_ylim(-0.02, 1.05)
+        ax.set_title("Cumulative Success Rate", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8); ax.grid(True, alpha=0.22, ls="--")
+        ax.set_facecolor("white")
+
+    fig.suptitle(f"Training Curves — {algorithm_name}",
+                 fontsize=12, fontweight="bold", y=1.02)
+    plt.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"[Plot] 训练曲线已保存至 {save_path}")
+    plt.show()
+
+
+# ─────────────────────────────────────────────────────────────────
+# 收敛曲线
+# ─────────────────────────────────────────────────────────────────
 def plot_iteration_curves(pso_stats, title="PSO Optimization Progress"):
     if not pso_stats:
         print("[Warning] pso_stats is empty.")
@@ -294,39 +446,30 @@ def plot_iteration_curves(pso_stats, title="PSO Optimization Progress"):
     fig.suptitle(title, fontsize=14, fontweight='bold')
 
     cfg_list = [
-        (axes[0, 0], scores,  "Best Fitness",      '#8E44AD', True),
-        (axes[0, 1], lengths, "Path Length",        '#2980B9', False),
-        (axes[1, 0], smooth,  "Smoothness (rad)",   '#E67E22', False),
-        (axes[1, 1], collis,  "Collision Count",    '#E74C3C', False),
+        (axes[0, 0], scores,  "Best Fitness",    '#8E44AD', True),
+        (axes[0, 1], lengths, "Path Length",      '#2980B9', False),
+        (axes[1, 0], smooth,  "Smoothness (rad)", '#E67E22', False),
+        (axes[1, 1], collis,  "Collision Count",  '#E74C3C', False),
     ]
     for ax, data, ylabel, color, use_log in cfg_list:
-        # 原始曲线（细、半透明）
         ax.plot(iters, data, color=color, lw=1.2, alpha=0.40, label='Raw')
-
-        # 移动平均（粗线）
         if len(data) > 10:
             win = max(5, len(data) // 15)
             ma  = np.convolve(data, np.ones(win)/win, mode='valid')
             ax.plot(iters[win-1:], ma, color=color, lw=2.2, label=f'MA-{win}')
-
-        # 标注最优点
         bi = int(np.argmin(data))
         ax.scatter(iters[bi], data[bi], s=90, c='red', zorder=8,
                    label=f'Best={data[bi]:.2f} @iter{iters[bi]}')
-
-        # 收敛区阴影
         conv_x = iters[int(len(iters) * 0.75)]
         ax.axvspan(conv_x, iters[-1], alpha=0.07, color='gray')
         ax.axvline(conv_x, color='gray', lw=0.8, ls=':', alpha=0.5)
         ax.text(conv_x, ax.get_ylim()[0], ' conv\n zone',
                 fontsize=7, color='gray', va='bottom')
-
         if use_log and min(data) > 0:
             ax.set_yscale('log')
-
         ax.set_xlabel("Iteration", fontsize=9)
-        ax.set_ylabel(ylabel,      fontsize=9)
-        ax.set_title(ylabel,       fontsize=10, fontweight='bold')
+        ax.set_ylabel(ylabel, fontsize=9)
+        ax.set_title(ylabel, fontsize=10, fontweight='bold')
         ax.legend(fontsize=8)
         ax.grid(True, alpha=0.3, ls='--')
         ax.set_xlim(left=0)
@@ -335,7 +478,6 @@ def plot_iteration_curves(pso_stats, title="PSO Optimization Progress"):
     plt.show()
 
 
-"打印训练日志"
 def print_iteration_summary(pso_stats, print_every: int = 10):
     if not pso_stats:
         return

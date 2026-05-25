@@ -1,3 +1,19 @@
+"""
+三维路径表示下的粒子群优化（PSO）：连续路径、适应度与迭代统计。
+
+功能概述
+--------
+- 在若干 waypoint 上优化连续 3D 路径，综合考虑长度、平滑、碰撞（插值采样）及势函数相关项。
+- ``optimize`` 返回最优路径与 ``OptimizationStats`` 列表，供主程序可视化、示范质量分档与 DQN 融合。
+
+实现说明
+--------
+- 粒子位置/速度在边界与起终点约束下更新；适应度越小越优。
+- ``path_length_3d`` / ``smoothness_3d`` 等工具函数对 ``(N,3)`` 数组路径定义指标，
+  与 ``path_metrics`` 中基于列表的包装互为补充（本模块侧重 PSO 内部数组表示）。
+
+依赖：``numpy``；与 ``Env`` 耦合用于碰撞查询。
+"""
 import numpy as np
 import math
 from dataclasses import dataclass
