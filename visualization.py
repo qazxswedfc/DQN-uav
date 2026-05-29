@@ -76,7 +76,7 @@ def _draw_xy_shadow_on_3d(ax3d, path, z_plane, *, color, lw=1.6, alpha=0.35, ls=
 _CYL_COLOR     = '#7FB3D3'   # 障碍物统一灰蓝
 _COL_PSO       = '#1A1A1A'   # PSO：近黑
 _COL_DQN       = '#E74C3C'   # ADWPSO-DQN：红色
-_COL_BASELINE  = '#0B3D91'   # Vanilla DQN 基线：深蓝色（与障碍灰蓝、ADWPSO 红区分）
+_COL_BASELINE  = '#0B3D91'   # base DQN 基线：深蓝色（与障碍灰蓝、ADWPSO 红区分）
 
 _PATH_STYLES = {
     "PSO":        dict(color=_COL_PSO,      lw=2.2, ls='-', alpha=0.92),
@@ -163,12 +163,12 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
         ax.scatter(px, py, pz,
                    color=_COL_PSO, s=16, zorder=6, alpha=0.65)
 
-    # ── Vanilla DQN 基线路径：深蓝色实线 ─────────────────────────
+    # ── base DQN 基线路径：深蓝色实线 ────────────────────────────
     if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
         bx, by, bz = baseline_dqn_path[:, 0], baseline_dqn_path[:, 1], baseline_dqn_path[:, 2]
         ax.plot(bx, by, bz,
                 color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95,
-                label="Vanilla DQN", zorder=5)
+                label="base DQN", zorder=5)
 
     # ── ADWPSO-DQN 路径（K2）：红色实线 ─────────────────────────
     if dqn_path is not None and len(dqn_path) > 0:
@@ -225,14 +225,13 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
               framealpha=0.88, edgecolor='0.72', fancybox=True)
 
     # ── 指标对比表格（图下方）────────────────────────────────────
-    rows, cols_hdr = [], ["Algorithm", "Length", "Smooth", "Steps", "Collision"]
+    rows, cols_hdr = [], ["Algorithm", "Avg Length", "Avg Smooth", "Avg Steps"]
     if pso_metrics:
         rows.append([
             "PSO",
             f"{pso_metrics.get('Length', 0):.2f}",
             f"{pso_metrics.get('Smooth', 0):.3f}",
             str(pso_metrics.get('Steps', 0)),
-            str(pso_metrics.get('Collision', 0)),
         ])
     if baseline_dqn_metrics and baseline_dqn_metrics.get("Steps", 0) > 0:
         rows.append([
@@ -240,7 +239,6 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
             f"{baseline_dqn_metrics.get('Length', 0):.2f}",
             f"{baseline_dqn_metrics.get('Smooth', 0):.3f}",
             str(baseline_dqn_metrics.get('Steps', 0)),
-            str(baseline_dqn_metrics.get('Collision', 0)),
         ])
     if dqn_metrics and dqn_metrics.get("Steps", 0) > 0:
         rows.append([
@@ -248,7 +246,6 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
             f"{dqn_metrics.get('Length', 0):.2f}",
             f"{dqn_metrics.get('Smooth', 0):.3f}",
             str(dqn_metrics.get('Steps', 0)),
-            str(dqn_metrics.get('Collision', 0)),
         ])
     if rows:
         n_rows = len(rows) + 1   # +1 for header
@@ -270,7 +267,7 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
                 cell.set_text_props(fontweight='bold')
             elif rows[r - 1][0] == "PSO":
                 cell.set_facecolor('#F4F6F7')
-            elif rows[r - 1][0] == "DQN (baseline)":
+            elif rows[r - 1][0] == "base DQN":
                 cell.set_facecolor('#EAF4FB')   # 浅蓝——与路径色一致
             else:
                 cell.set_facecolor('#FDEDEC')   # 浅红——ADWPSO-DQN
@@ -308,10 +305,10 @@ def plot_training_curves(
     save_path: str = None,
 ):
     """
-    绘制三条训练曲线（对应参考图风格）：
+    绘制训练曲线（对应参考图风格）：
       ① 奖励散点 + 移动平均（参考图3）
       ② Q 值均值 ± std 色带（参考图1）
-      ③ 累积成功率（参考图2）
+      ③ 窗口成功率（参考图2）
 
     Parameters
     ----------
@@ -331,6 +328,7 @@ def plot_training_curves(
     has_q  = q_val_log  is not None and len(q_val_log)  > 0
     has_sr = success_log is not None and len(success_log) > 0
     ncols  = 1 + int(has_q) + int(has_sr)
+    _cmap = ["#3498DB", "#E67E22", "#9B59B6", "#E74C3C"]
 
     fig, axes = plt.subplots(1, ncols, figsize=(6.5 * ncols, 5))
     if ncols == 1:
@@ -373,7 +371,6 @@ def plot_training_curves(
             ax.plot(ep_q, q_clean, color="#1E8449", lw=1.5, label=algorithm_name)
 
         # 额外对比算法
-        _cmap = ["#3498DB", "#E67E22", "#9B59B6", "#E74C3C"]
         if compare:
             for ci, (alg, data) in enumerate(compare.items()):
                 q_c = np.asarray(data.get("q", []), dtype=float)
@@ -395,27 +392,38 @@ def plot_training_curves(
         ax.legend(fontsize=8); ax.grid(True, alpha=0.22, ls="--")
         ax.set_facecolor("white")
 
-    # ── ③ 累积成功率──────────────────────────────────────────────
+    # ── ③ 窗口成功率（避免累积指标掩盖训练过程）─────────────────────
     if has_sr:
         ax = axes[ax_idx]; ax_idx += 1
         sr_arr = np.asarray(success_log, dtype=float)
-        cum_sr = np.cumsum(sr_arr) / np.arange(1, len(sr_arr) + 1)
-        ax.plot(episodes[:len(cum_sr)], cum_sr, color="#3498DB",
-                lw=2.2, label=algorithm_name)
+        if len(sr_arr) >= smooth_window:
+            sr_ma = _moving_avg(sr_arr, smooth_window)
+            ep_sr = episodes[smooth_window - 1 :]
+            ax.plot(ep_sr, sr_ma, color="#3498DB",
+                    lw=2.2, label=f"{algorithm_name} (SR@{smooth_window})")
+        else:
+            ax.plot(episodes[:len(sr_arr)], sr_arr, color="#3498DB",
+                    lw=1.5, alpha=0.7, label=algorithm_name)
 
         if compare:
             for ci, (alg, data) in enumerate(compare.items()):
                 sr_c = np.asarray(data.get("sr", []), dtype=float)
                 if len(sr_c) == 0:
                     continue
-                cum_c = np.cumsum(sr_c) / np.arange(1, len(sr_c) + 1)
-                ax.plot(np.arange(1, len(cum_c)+1), cum_c,
-                        color=_cmap[ci % len(_cmap)], lw=2.2, label=alg)
+                if len(sr_c) >= smooth_window:
+                    sr_c_ma = _moving_avg(sr_c, smooth_window)
+                    ep_c = np.arange(smooth_window, len(sr_c) + 1)
+                    ax.plot(ep_c, sr_c_ma,
+                            color=_cmap[ci % len(_cmap)], lw=2.2,
+                            label=f"{alg} (SR@{smooth_window})")
+                else:
+                    ax.plot(np.arange(1, len(sr_c) + 1), sr_c,
+                            color=_cmap[ci % len(_cmap)], lw=1.5, alpha=0.7, label=alg)
 
         ax.set_xlabel("Episode", fontsize=10)
         ax.set_ylabel("Success Rate", fontsize=10)
         ax.set_ylim(-0.02, 1.05)
-        ax.set_title("Cumulative Success Rate", fontsize=11, fontweight="bold")
+        ax.set_title("Windowed Success Rate", fontsize=11, fontweight="bold")
         ax.legend(fontsize=8); ax.grid(True, alpha=0.22, ls="--")
         ax.set_facecolor("white")
 

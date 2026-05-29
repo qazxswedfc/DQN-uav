@@ -246,6 +246,7 @@ def train_base_dqn(cfg: Config, env: Env, agent: BaseDQN) -> dict:
     success_log = []
     q_val_log = []
     best_goal_dist = float("inf")
+    best_success_steps = math.inf
     target_every = max(int(getattr(cfg, "target_update", 10)), 1)
 
     for i_episode in range(cfg.train_eps):
@@ -278,6 +279,12 @@ def train_base_dqn(cfg: Config, env: Env, agent: BaseDQN) -> dict:
         )
         if reached_goal:
             success_log.append(1)
+            # 记录“成功到达且步数最少”的路径，避免可视化误选失败轨迹
+            if is_discrete_continuous_path(env.x_g, env.y_g, env.z_g) and steps < best_success_steps:
+                best_success_steps = int(steps)
+                env.best_x = env.x_g.copy()
+                env.best_y = env.y_g.copy()
+                env.best_z = env.z_g.copy()
         else:
             success_log.append(0)
             if bool(getattr(cfg, "keep_best_partial_path", True)) and len(env.x_g) > 1:
@@ -326,16 +333,21 @@ def rollout_base_greedy(agent: BaseDQN, env: Env, max_steps: int = 1200) -> np.n
 
 def extract_base_dqn_path(train_env: Env, agent: BaseDQN, max_steps: int = 800) -> Tuple[List[float], List[float], List[float]]:
     """从训练环境记录或贪心 rollout 提取用于可视化的 xyz 列表。"""
+    # 优先使用训练过程中保存的“成功到达终点”的最佳轨迹
     if (
         len(train_env.best_x) > 0
+        and (train_env.best_x[-1], train_env.best_y[-1], train_env.best_z[-1])
+        == (train_env.target_x, train_env.target_y, train_env.target_z)
         and is_discrete_continuous_path(train_env.best_x, train_env.best_y, train_env.best_z)
     ):
         return train_env.best_x, train_env.best_y, train_env.best_z
 
-    if len(train_env.best_x) > 1:
-        return train_env.best_x, train_env.best_y, train_env.best_z
-
+    # 若训练轨迹中没有成功样本，使用贪心 rollout 作为模型代表路径
     greedy = rollout_base_greedy(agent, Env(), max_steps=max_steps)
     if greedy is not None and len(greedy) > 1:
         return greedy[:, 0].tolist(), greedy[:, 1].tolist(), greedy[:, 2].tolist()
+
+    # 最后才回退到“最接近目标”的失败轨迹
+    if len(train_env.best_x) > 1:
+        return train_env.best_x, train_env.best_y, train_env.best_z
     return [], [], []

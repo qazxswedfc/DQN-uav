@@ -69,9 +69,10 @@ def augment_state(
     原始 [x,y,z] -> 网络输入向量（可选拼接 PSO 特征）。
 
     pso_feature_weight（由 apply_stage_schedule 写入 cfg）：
-      - early stage ≈ 1.0：PSO 特征全量输入，FusionResidual 充分利用路径信息
-      - late  stage ≈ 0.0：PSO 特征置零，网络退化为纯位置输入，
-        消除 FusionResidual 在 late stage 的"路径锚定"效应。
+      - early stage ≈ 1.0：PSO 特征全量输入
+      - middle stage ≈ 0.5：半自主，仍保留走廊感知
+      - late  stage ≥ late_pso_feature_weight_min（默认 0.25）：弱化但不切断，
+        避免输入分布突变；导引由 guidance_risk_only 负责“仅风险纠偏”。
     """
     x, y, z = float(raw_state[0]), float(raw_state[1]), float(raw_state[2])
     if pso_path is not None and len(pso_path) >= 2 and bool(getattr(cfg, "use_pso_state", True)):
@@ -170,8 +171,9 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
     三阶段调度（渐进插值版）：
     用两个 sigmoid 软过渡替代原先的硬切换，消除分布激变。
     Early [0, b1]: PSO 引导探索 + 强示范注入
-    Middle [b1, b2]: 强化 replay 中 PSO 样本优先训练
-    Late [b2, 1.0]: 风险触发纠偏，DQN 主导
+    Middle [b1, b2]: 逐步降低导引，保留 PSO 特征/示范以学习半自主策略
+    Late [b2, 1.0]: DQN 主导 + guidance_risk_only 局部纠偏；
+      保留 PSO 特征与少量示范样本（非“完全切断 PSO”），避免观测分布突变与灾难性遗忘。
     """
     progress = float(i_episode + 1) / max(float(cfg.train_eps), 1.0)
     b1, b2 = getattr(cfg, "stage_boundaries", (0.30, 0.70))
@@ -189,18 +191,28 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
         mid_val = _sigmoid_lerp(v_e, v_m, progress, center=b1)
         return _sigmoid_lerp(mid_val, v_l, progress, center=b2)
 
-    cfg.lambda_pso = blend(0.12, 0.08, 0.00)  # late stage 完全关闭 PSO shaping
-    cfg.online_pre_prob = blend(0.030, 0.010, 0.001)
-    cfg.pso_batch_fraction = blend(0.35, 0.20, 0.03)
-    cfg.aux_bc_weight = blend(0.08, 0.03, 0.00)
-    cfg.guidance_epsilon_threshold = blend(0.05, 0.20, 0.40)
-    cfg.guidance_base_prob = blend(0.75, 0.35, 0.03)
-    cfg.guidance_min_prob = blend(0.25, 0.08, 0.00)
+    # Late 阶段终点取自 Config 下界，避免“观测/奖励/回放”同时断崖式切换
+    late_lambda = float(getattr(cfg, "late_lambda_pso_min", 0.03))
+    late_online_pre = float(getattr(cfg, "late_online_pre_prob_min", 0.005))
+    late_batch = float(getattr(cfg, "late_pso_batch_fraction_min", 0.10))
+    late_aux_bc = float(getattr(cfg, "late_aux_bc_weight_min", 0.01))
+    late_guide_base = float(getattr(cfg, "late_guidance_base_prob_min", 0.08))
+    late_guide_min = float(getattr(cfg, "late_guidance_min_prob_min", 0.02))
+    late_fail_pre = float(getattr(cfg, "late_fail_pre_inject_min", 4.0))
+    late_feat_w = float(getattr(cfg, "late_pso_feature_weight_min", 0.25))
+
+    cfg.lambda_pso = blend(0.12, 0.08, late_lambda)
+    cfg.online_pre_prob = blend(0.030, 0.010, late_online_pre)
+    cfg.pso_batch_fraction = blend(0.35, 0.20, late_batch)
+    cfg.aux_bc_weight = blend(0.08, 0.03, late_aux_bc)
+    cfg.guidance_epsilon_threshold = blend(0.05, 0.20, 0.35)
+    cfg.guidance_base_prob = blend(0.75, 0.35, late_guide_base)
+    cfg.guidance_min_prob = blend(0.25, 0.08, late_guide_min)
     cfg.guidance_risk_only = stage == "late"
-    cfg.fail_pre_inject = max(1, round(blend(8.0, 4.0, 1.0)))
+    cfg.fail_pre_inject = max(1, round(blend(8.0, 4.0, late_fail_pre)))
     cfg.turn_penalty_weight = blend(0.05, 0.08, 0.12)
     cfg.reverse_penalty = blend(0.08, 0.12, 0.18)
-    cfg.pso_feature_weight = blend(1.0, 0.5, 0.0)
+    cfg.pso_feature_weight = blend(1.0, 0.5, late_feat_w)
 
     env.lambda_pso = float(cfg.lambda_pso)
     env.turn_penalty_weight = float(cfg.turn_penalty_weight)

@@ -33,8 +33,8 @@ class Env:
         self.y_min, self.y_max = 0, 100
         self.z_min, self.z_max = 0, 100
 
-        self.start = (0, 0, 0)
-        self.goal  = (90, 100, 100)
+        self.start = (10, 10, 0)
+        self.goal  = (88, 90, 90)
 
         self.x, self.y, self.z = self.start
         self.target_x, self.target_y, self.target_z = self.goal

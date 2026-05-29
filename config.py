@@ -62,7 +62,7 @@ class Config:
         self.gamma = 0.9  # Discount Factor
         self.lr = 3e-4  # Learning rate of neural networks学习率
         self.memory_capacity = 300000  # Capacity of memory replay，内容容量
-        self.train_eps = 1000  # 训练的episodes数量（ADWPSO-DQN）
+        self.train_eps = 2000  # 训练的episodes数量（ADWPSO-DQN）
         # Vanilla DQN 基线单独训练轮次（无 PSO 融合，通常需更多 episode）
         _base_eps_env = os.environ.get("ADWPSO_BASE_DQN_TRAIN_EPS", "").strip()
         if _base_eps_env:
@@ -118,7 +118,8 @@ class Config:
         self.keep_best_partial_path = True
         self.stage_boundaries = (0.30, 0.70)
         self.current_stage = "early"
-        self.max_steps_per_episode = 1500
+        # 单回合步数上限：降低可减轻超时坏轨迹对回放池的污染
+        self.max_steps_per_episode = 1000
         # 轨迹平滑奖励（Env.step 内使用）
         self.turn_penalty_weight = 0.08
         self.reverse_penalty = 0.12
@@ -130,6 +131,14 @@ class Config:
         self.grad_clip = 10.0
         # 多尺度动作：步数效率奖励（scale>1 时额外给正向奖励，进一步激励大步长）
         self.step_efficiency_bonus = 0.05
-        # PSO 特征权重：从 1.0 线性衰减至 0.0（late stage 完全关闭 PSO 特征输入）
-        # 防止 FusionResidual 在 late stage 仍把 Q 值锚定在 PSO 路径附近。
+        # PSO 特征权重：由 apply_stage_schedule 按阶段写入；late 下界见 late_pso_feature_weight_min
         self.pso_feature_weight = 1.0
+        # —— Late 阶段下界（抗遗忘：保留弱 PSO 通道，仅减弱导引而非切断）——
+        self.late_pso_feature_weight_min = 0.25
+        self.late_pso_batch_fraction_min = 0.10
+        self.late_lambda_pso_min = 0.03
+        self.late_online_pre_prob_min = 0.005
+        self.late_aux_bc_weight_min = 0.01
+        self.late_guidance_base_prob_min = 0.08
+        self.late_guidance_min_prob_min = 0.02
+        self.late_fail_pre_inject_min = 4.0

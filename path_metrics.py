@@ -86,8 +86,11 @@ def rdp_simplify_path(x_list, y_list, z_list, epsilon: float = 1.5):
     return xs, ys, zs
 
 
-def check_path_collision(env: Env, x, y, z, steps_per_seg=15):
-    """逐段插值检查碰撞（比只检查离散点更严格） 碰撞检测"""
+def check_path_collision(env: Env, x, y, z, steps_per_seg=None):
+    """
+    逐段插值检查碰撞（比只检查离散点更严格）。
+    若 steps_per_seg 为 None，则按段长自适应采样，避免长段漏检。
+    """
     n = min(len(x), len(y), len(z))
     if n < 2:
         return False, -1
@@ -95,7 +98,13 @@ def check_path_collision(env: Env, x, y, z, steps_per_seg=15):
     for i in range(n - 1):
         p1 = np.array([x[i], y[i], z[i]], dtype=float)
         p2 = np.array([x[i + 1], y[i + 1], z[i + 1]], dtype=float)
-        t = np.linspace(0, 1, steps_per_seg)[:, None]
+        seg_len = float(np.linalg.norm(p2 - p1))
+        adaptive_steps = max(2, int(np.ceil(seg_len)) + 1)
+        if steps_per_seg is None:
+            n_steps = adaptive_steps
+        else:
+            n_steps = max(int(steps_per_seg), adaptive_steps)
+        t = np.linspace(0, 1, n_steps)[:, None]
         pts = p1 * (1 - t) + p2 * t
         for _k, p in enumerate(pts):
             if env.if_in_obs(float(p[0]), float(p[1]), float(p[2])):

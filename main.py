@@ -28,7 +28,7 @@ from Env import Env
 from agent import DQN
 from baseDQN import (
     BaseDQN,
-    extract_base_dqn_path,
+    rollout_base_greedy,
     train_base_dqn,
     vanilla_config_from,
 )
@@ -48,7 +48,6 @@ from path_metrics import (
     is_discrete_continuous_path,
     path_length_3d,
     path_smoothness_3d,
-    rdp_simplify_path,
 )
 from pso3D import PSO3D
 from replay_demo import compute_trajectory_quality_score, prefill_replay_with_pso
@@ -65,7 +64,9 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
     Training with PSO state/reward fusion, mixed replay, online PRE injection.
     """
     rewards = []
-    success_log = []  # 每个 episode 是否到达终点（1/0）
+    # 论文口径成功：到达终点 + 无碰撞 + 未超时
+    success_log = []
+    collision_log = []  # 每个 episode 是否发生过碰撞（1/0）
     q_val_log = []  # 每个 episode 的平均 Q 值
     BestIters = math.inf
     best_goal_dist = float("inf")
@@ -121,6 +122,7 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         state = augment_state(env, pso_path, raw, cfg)
         done = False
         timed_out = False
+        episode_collision = False
         ep_reward = 0
         iter = 1
         episode_indices = []
@@ -140,6 +142,8 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
 
             raw1, reward, done = unpack_step_result(env.step(action))
             state1 = augment_state(env, pso_path, raw1, cfg)
+            if bool(getattr(env, "last_step_collision", False)) or float(reward) == float(env.collision_penalty):
+                episode_collision = True
 
             if iter > int(getattr(cfg, "max_steps_per_episode", 1500)):
                 # 仅终止当前回合，继续后续训练；避免提前结束整个训练流程
@@ -185,11 +189,12 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         # 记录最优轨迹：优先到达目标；否则保留“离目标最近且无碰撞”的轨迹
         cur_goal_dist = env.distance3(env.x, env.y, env.z, env.target_x, env.target_y, env.target_z)
         reached_goal = done and (env.x, env.y, env.z) == (env.target_x, env.target_y, env.target_z)
-        collided = bool(getattr(env, "last_step_collision", False))
+        collided = bool(episode_collision)
         if collided:
             collision_eps += 1
+        success = bool(reached_goal and (not collided) and (not timed_out))
 
-        if reached_goal:
+        if success:
             ep_length = path_length_3d(env.x_g, env.y_g, env.z_g)
             ep_smooth = path_smoothness_3d(env.x_g, env.y_g, env.z_g)
             quality = compute_trajectory_quality_score(ep_length, ep_smooth, 0, pso_ref_length, pso_ref_smooth)
@@ -257,7 +262,8 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
                 )
             )
         rewards.append([ep_reward, iter])
-        success_log.append(1 if reached_goal else 0)
+        success_log.append(1 if success else 0)
+        collision_log.append(1 if collided else 0)
         q_val_log.append(agent.flush_episode_q())
 
     print("Complete training！")
@@ -268,7 +274,12 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
     print(f"[Train] timeout episodes: {timeout_eps}/{cfg.train_eps}")
     print(f"[Fusion] Online PRE transitions (approx): {online_pre_total}")
     np.save("T.npy", visit)
-    return {"rewards": rewards, "success_log": success_log, "q_val_log": q_val_log}
+    return {
+        "rewards": rewards,
+        "success_log": success_log,
+        "collision_log": collision_log,
+        "q_val_log": q_val_log,
+    }
 
 
 
@@ -293,6 +304,48 @@ def rollout_dqn_greedy(
         if done:
             break
     return np.asarray(path, dtype=float)
+
+
+def _evaluate_greedy_rollouts(
+    rollout_fn,
+    n_eval: int = 20,
+):
+    """
+    对给定 rollout 函数进行多次贪心评估，返回：
+    - avg_metrics: 平均长度/平均平滑度/平均步数
+    - rep_path_arr: 代表路径（优先成功且步数最少）
+    """
+    lengths, smooths, steps = [], [], []
+    best_steps = math.inf
+    rep_path_arr = None
+
+    for _ in range(max(1, int(n_eval))):
+        eval_env = Env()
+        path_arr = rollout_fn(eval_env)
+        if path_arr is None or len(path_arr) <= 1:
+            continue
+
+        x = path_arr[:, 0].tolist()
+        y = path_arr[:, 1].tolist()
+        z = path_arr[:, 2].tolist()
+        lengths.append(float(path_length_3d(x, y, z)))
+        smooths.append(float(path_smoothness_3d(x, y, z)))
+        cur_steps = int(max(len(x) - 1, 0))
+        steps.append(cur_steps)
+
+        reached = (x[-1], y[-1], z[-1]) == (eval_env.target_x, eval_env.target_y, eval_env.target_z)
+        if reached and cur_steps < best_steps:
+            best_steps = cur_steps
+            rep_path_arr = path_arr
+        elif rep_path_arr is None:
+            rep_path_arr = path_arr
+
+    avg_metrics = {
+        "Length": float(np.mean(lengths)) if lengths else 0.0,
+        "Smooth": float(np.mean(smooths)) if smooths else 0.0,
+        "Steps": int(round(float(np.mean(steps)))) if steps else 0,
+    }
+    return avg_metrics, rep_path_arr
 
 
 if __name__ == "__main__":
@@ -332,7 +385,7 @@ if __name__ == "__main__":
     pso_metrics = {
         "Length": float(path_length_3d(pso_x, pso_y, pso_z)),
         "Smooth": float(path_smoothness_3d(pso_x, pso_y, pso_z)),
-        "Steps": int(len(pso_path)),
+        "Steps": int(max(len(pso_path) - 1, 0)),
         "Collision": int(pso_collision),
     }
 
@@ -355,25 +408,17 @@ if __name__ == "__main__":
             base_agent = BaseDQN(3, base_env.action_dim, base_cfg)
             train_base_dqn(base_cfg, base_env, base_agent)
 
-            base_x, base_y, base_z = extract_base_dqn_path(base_env, base_agent, max_steps=800)
-            if len(base_x) > 0:
-                base_x_s, base_y_s, base_z_s = rdp_simplify_path(
-                    base_x, base_y, base_z, epsilon=1.5
-                )
-                base_collision, _ = check_path_collision(base_env, base_x_s, base_y_s, base_z_s)
-                base_metrics = {
-                    "Length": path_length_3d(base_x_s, base_y_s, base_z_s),
-                    "Smooth": path_smoothness_3d(base_x_s, base_y_s, base_z_s),
-                    "Steps": len(base_x_s),
-                    "Collision": int(base_collision),
-                }
-                base_path_arr = np.stack([base_x_s, base_y_s, base_z_s], axis=1)
+            base_metrics, base_path_arr = _evaluate_greedy_rollouts(
+                rollout_fn=lambda e: rollout_base_greedy(base_agent, e, max_steps=800),
+                n_eval=20,
+            )
+            if base_path_arr is not None and len(base_path_arr) > 1:
                 print(
-                    f"[BaseDQN] path metrics: Length={base_metrics['Length']:.2f}, "
-                    f"Steps={base_metrics['Steps']}, Collision={base_metrics['Collision']}"
+                    f"[BaseDQN][Greedy-Eval] avg_length={base_metrics['Length']:.2f}, "
+                    f"avg_steps={base_metrics['Steps']}"
                 )
             else:
-                print("[BaseDQN] no valid path for visualization.")
+                print("[BaseDQN] no valid greedy rollout path for visualization.")
         except Exception as e:
             print(f"[WARN] Base DQN stage failed: {e}")
 
@@ -403,61 +448,20 @@ if __name__ == "__main__":
             train_result = train(cfg, dqn_env, agent, pso_path=pso_path)
             _train_rewards = train_result["rewards"]
             _train_success = train_result["success_log"]
+            _train_collision = train_result["collision_log"]
             _train_q = train_result["q_val_log"]
 
-            # 仅使用成功到达终点的轨迹，不再使用失败回退轨迹
-            reached_goal_path = (
-                len(dqn_env.best_x) > 0
-                and (dqn_env.best_x[-1], dqn_env.best_y[-1], dqn_env.best_z[-1])
-                == (dqn_env.target_x, dqn_env.target_y, dqn_env.target_z)
-                and is_discrete_continuous_path(dqn_env.best_x, dqn_env.best_y, dqn_env.best_z)
+            dqn_metrics, dqn_path_arr = _evaluate_greedy_rollouts(
+                rollout_fn=lambda e: rollout_dqn_greedy(agent, e, cfg, pso_path=pso_path, max_steps=800),
+                n_eval=20,
             )
-            if reached_goal_path:
-                dqn_x, dqn_y, dqn_z = dqn_env.best_x, dqn_env.best_y, dqn_env.best_z
+            if dqn_path_arr is not None and len(dqn_path_arr) > 1:
+                print(
+                    f"[ADWPSO-DQN][Greedy-Eval] avg_length={dqn_metrics['Length']:.2f}, "
+                    f"avg_steps={dqn_metrics['Steps']}"
+                )
             else:
-                if len(dqn_env.best_x) > 1:
-                    dqn_x, dqn_y, dqn_z = dqn_env.best_x, dqn_env.best_y, dqn_env.best_z
-                    tail_dist = dqn_env.distance3(
-                        dqn_x[-1],
-                        dqn_y[-1],
-                        dqn_z[-1],
-                        dqn_env.target_x,
-                        dqn_env.target_y,
-                        dqn_env.target_z,
-                    )
-                    print(
-                        "[DQN] 没有到达终点的轨迹，使用最接近目标的轨迹 "
-                        f"(tail distance={tail_dist:.2f})."
-                    )
-                else:
-                    greedy_path = rollout_dqn_greedy(agent, Env(), cfg, pso_path=pso_path, max_steps=800)
-                    if greedy_path is not None and len(greedy_path) > 1:
-                        dqn_x = greedy_path[:, 0].tolist()
-                        dqn_y = greedy_path[:, 1].tolist()
-                        dqn_z = greedy_path[:, 2].tolist()
-                        print("[DQN] Using greedy rollout path for visualization.贪心推理")
-                    else:
-                        dqn_x, dqn_y, dqn_z = [], [], []
-                        print("[DQN] No valid continuous trajectory found in current training run.")
-
-            if len(dqn_x) > 0:
-                dqn_collision, _ = check_path_collision(
-                    dqn_env,
-                    dqn_x,
-                    dqn_y,
-                    dqn_z,
-                )
-                # RDP 简化：去除微锯齿，保留障碍绕行关键节点
-                dqn_x_s, dqn_y_s, dqn_z_s = rdp_simplify_path(
-                    dqn_x, dqn_y, dqn_z, epsilon=1.5
-                )
-                dqn_metrics = {
-                    "Length": path_length_3d(dqn_x_s, dqn_y_s, dqn_z_s),
-                    "Smooth": path_smoothness_3d(dqn_x_s, dqn_y_s, dqn_z_s),
-                    "Steps": len(dqn_x_s),
-                    "Collision": int(dqn_collision),
-                }
-                dqn_path_arr = np.stack([dqn_x_s, dqn_y_s, dqn_z_s], axis=1)
+                print("[DQN] No valid greedy rollout path for visualization.")
         except Exception as e:
             # DQN 失败时不中断，仍然展示 PSO 路径图。
             print(f"[WARN] DQN stage failed, fallback to PSO-only visualization: {e}")
