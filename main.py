@@ -51,7 +51,7 @@ from path_metrics import (
 )
 from pso3D import PSO3D
 from replay_demo import compute_trajectory_quality_score, prefill_replay_with_pso
-from visualization import plot_compare_3d, plot_iteration_curves, plot_training_curves, print_iteration_summary
+from visualization import plot_compare_3d, plot_iteration_curves, plot_training_curves, print_iteration_summary, plot_metrics_dashboard
 
 
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"#针对macOs
@@ -68,6 +68,9 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
     success_log = []
     collision_log = []  # 每个 episode 是否发生过碰撞（1/0）
     q_val_log = []  # 每个 episode 的平均 Q 值
+    path_length_log = []  # 每个成功 episode 的路径长度（失败时为 None）
+    smooth_log = []       # 每个成功 episode 的平滑度（失败时为 None）
+    step_log = []         # 每个 episode 的步数（含失败/超时）
     BestIters = math.inf
     best_goal_dist = float("inf")
     count = 0
@@ -199,6 +202,8 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
             ep_smooth = path_smoothness_3d(env.x_g, env.y_g, env.z_g)
             quality = compute_trajectory_quality_score(ep_length, ep_smooth, 0, pso_ref_length, pso_ref_smooth)
             ep_continuous = is_discrete_continuous_path(env.x_g, env.y_g, env.z_g)
+            path_length_log.append(float(ep_length))
+            smooth_log.append(float(ep_smooth))
 
             if ep_continuous and iter < BestIters:
                 BestIters = iter
@@ -211,6 +216,10 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
                 n = len(episode_indices)
                 tail_scale = float(getattr(cfg, "success_replay_tail_boost", 1.60))
                 head_boost = float(getattr(cfg, "success_replay_boost", 1.25))
+                # F: 路径长度优于PSO参考时给额外优先级加成，强化"短路径"样本的复用
+                if ep_length < pso_ref_length:
+                    length_ratio = float(np.clip(pso_ref_length / (ep_length + 1e-6), 1.0, 1.5))
+                    head_boost = head_boost * length_ratio
                 ramp = np.linspace(1.0, max(tail_scale, 1.0), n, dtype=float)
                 new_pr = (head_boost * ramp).tolist()
                 agent.memory.update_priorities(episode_indices, new_pr)
@@ -265,6 +274,10 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         success_log.append(1 if success else 0)
         collision_log.append(1 if collided else 0)
         q_val_log.append(agent.flush_episode_q())
+        step_log.append(iter - 1)
+        if not success:
+            path_length_log.append(None)
+            smooth_log.append(None)
 
     print("Complete training！")
     print(
@@ -279,6 +292,11 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         "success_log": success_log,
         "collision_log": collision_log,
         "q_val_log": q_val_log,
+        "path_length_log": path_length_log,
+        "smooth_log": smooth_log,
+        "step_log": step_log,
+        "pso_ref_length": pso_ref_length,
+        "pso_ref_smooth": pso_ref_smooth,
     }
 
 
@@ -436,7 +454,7 @@ if __name__ == "__main__":
             # if _p0 is not None:
             #     print(f"[Torch] policy_net 参数所在设备: {_p0.device}（应与 {cfg.device} 一致）")
 
-            demo_stats = prefill_replay_with_pso(agent, Env(), pso_path, cfg, repeat=3)#预填充经验回放池，repeat=3表示重复3次
+            demo_stats = prefill_replay_with_pso(agent, Env(), pso_path, cfg, repeat=8)#预填充经验回放池，repeat=8增强PSO示范样本占比
             print(
                 f"{'=' * 6}将PSO路径填入经验回放池{'=' * 6}\n"
                 f"[PSO->Replay] actions={demo_stats['actions']} added={demo_stats['added']} "
@@ -450,6 +468,11 @@ if __name__ == "__main__":
             _train_success = train_result["success_log"]
             _train_collision = train_result["collision_log"]
             _train_q = train_result["q_val_log"]
+            _train_path_len = train_result.get("path_length_log", [])
+            _train_smooth = train_result.get("smooth_log", [])
+            _train_steps = train_result.get("step_log", [])
+            _pso_ref_len = train_result.get("pso_ref_length", None)
+            _pso_ref_smooth = train_result.get("pso_ref_smooth", None)
 
             dqn_metrics, dqn_path_arr = _evaluate_greedy_rollouts(
                 rollout_fn=lambda e: rollout_dqn_greedy(agent, e, cfg, pso_path=pso_path, max_steps=800),
@@ -468,6 +491,20 @@ if __name__ == "__main__":
 
     if RUN_DQN and "train_result" in dir():
         try:
+            # base DQN 对比数据（若已训练）
+            _base_compare = None
+            if RUN_BASE_DQN and "base_agent" in dir():
+                try:
+                    from baseDQN import train_base_dqn as _tbdqn
+                    _base_compare = {
+                        "base DQN": {
+                            "q": getattr(base_agent, "_ep_q_history", []),
+                            "sr": getattr(base_agent, "_ep_success_history", []),
+                        }
+                    }
+                except Exception:
+                    _base_compare = None
+
             plot_training_curves(
                 _train_rewards,
                 q_val_log=_train_q,
@@ -477,6 +514,22 @@ if __name__ == "__main__":
             )
         except Exception as _e:
             print(f"[WARN] plot_training_curves failed: {_e}")
+
+        try:
+            plot_metrics_dashboard(
+                path_length_log=_train_path_len,
+                smooth_log=_train_smooth,
+                step_log=_train_steps,
+                success_log=_train_success,
+                pso_ref_length=_pso_ref_len,
+                pso_ref_smooth=_pso_ref_smooth,
+                pso_metrics=pso_metrics,
+                dqn_metrics=dqn_metrics,
+                base_metrics=base_metrics if RUN_BASE_DQN else None,
+                smooth_window=max(10, cfg.train_eps // 50),
+            )
+        except Exception as _e:
+            print(f"[WARN] plot_metrics_dashboard failed: {_e}")
 
         # run_ablation_experiments(cfg, env, pso_path, pso_stats)
     plot_compare_3d(

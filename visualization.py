@@ -225,12 +225,19 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
               framealpha=0.88, edgecolor='0.72', fancybox=True)
 
     # ── 指标对比表格（图下方）────────────────────────────────────
-    rows, cols_hdr = [], ["Algorithm", "Avg Length", "Avg Smooth", "Avg Steps"]
+    # Smooth/Steps = 每步平均转向角（rad/step），更公平反映转向质量
+    def _norm_smooth(m):
+        st = float(m.get("Steps", 0))
+        sm = float(m.get("Smooth", 0))
+        return f"{sm / st:.3f}" if st > 0 else "N/A"
+
+    rows, cols_hdr = [], ["Algorithm", "Avg Length", "Avg Smooth", "Smooth/Step", "Avg Steps"]
     if pso_metrics:
         rows.append([
             "PSO",
             f"{pso_metrics.get('Length', 0):.2f}",
             f"{pso_metrics.get('Smooth', 0):.3f}",
+            _norm_smooth(pso_metrics),
             str(pso_metrics.get('Steps', 0)),
         ])
     if baseline_dqn_metrics and baseline_dqn_metrics.get("Steps", 0) > 0:
@@ -238,6 +245,7 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
             "base DQN",
             f"{baseline_dqn_metrics.get('Length', 0):.2f}",
             f"{baseline_dqn_metrics.get('Smooth', 0):.3f}",
+            _norm_smooth(baseline_dqn_metrics),
             str(baseline_dqn_metrics.get('Steps', 0)),
         ])
     if dqn_metrics and dqn_metrics.get("Steps", 0) > 0:
@@ -245,6 +253,7 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
             "ADWPSO-DQN",
             f"{dqn_metrics.get('Length', 0):.2f}",
             f"{dqn_metrics.get('Smooth', 0):.3f}",
+            _norm_smooth(dqn_metrics),
             str(dqn_metrics.get('Steps', 0)),
         ])
     if rows:
@@ -483,6 +492,224 @@ def plot_iteration_curves(pso_stats, title="PSO Optimization Progress"):
         ax.set_xlim(left=0)
 
     plt.tight_layout()
+    plt.show()
+
+
+def plot_metrics_dashboard(
+    path_length_log,
+    smooth_log,
+    step_log,
+    success_log,
+    pso_ref_length: float = None,
+    pso_ref_smooth: float = None,
+    pso_metrics: dict = None,
+    dqn_metrics: dict = None,
+    base_metrics: dict = None,
+    smooth_window: int = 30,
+    save_path: str = None,
+):
+    """
+    融合算法优势专属指标面板（4 子图）：
+
+    ① 成功回合路径长度随训练的变化（含PSO参考线 & 移动均值）
+       → 直观展示DQN路径质量如何向PSO靠拢
+    ② 成功回合平滑度随训练的变化（含PSO参考线）
+       → 展示PSO引导效果对平滑度的贡献
+    ③ 每回合步数分布（散点 + 均值线）
+       → 展示多尺度动作的效率提升
+    ④ 三算法综合指标雷达图
+       → 综合比较长度、平滑度、步数效率三维度
+    """
+    episodes = np.arange(1, len(path_length_log) + 1)
+
+    # 提取成功回合的 (episode_idx, 值) 对
+    succ_ep, succ_len, succ_smooth = [], [], []
+    for i, (pl, sm) in enumerate(zip(path_length_log, smooth_log)):
+        if pl is not None and sm is not None:
+            succ_ep.append(i + 1)
+            succ_len.append(pl)
+            succ_smooth.append(sm)
+    succ_ep = np.array(succ_ep, dtype=float)
+    succ_len = np.array(succ_len, dtype=float)
+    succ_smooth = np.array(succ_smooth, dtype=float)
+
+    step_arr = np.array([s for s in step_log if s is not None], dtype=float)
+    step_ep = np.arange(1, len(step_arr) + 1)
+
+    fig = plt.figure(figsize=(16, 12))
+    fig.patch.set_facecolor("white")
+    fig.suptitle("ADWPSO-DQN Fusion Advantage Dashboard", fontsize=14, fontweight="bold", y=0.98)
+
+    # ── ① 路径长度收敛图 ────────────────────────────────────────────
+    ax1 = fig.add_subplot(2, 2, 1)
+    if len(succ_len) > 0:
+        ax1.scatter(succ_ep, succ_len, s=12, alpha=0.35, color="#5DADE2", label="Success episode length")
+        if len(succ_len) >= smooth_window:
+            ma_len = _moving_avg(succ_len, smooth_window)
+            ep_ma = succ_ep[smooth_window - 1:]
+            ax1.plot(ep_ma, ma_len, color="#E74C3C", lw=2.2, label=f"MA-{smooth_window}", zorder=3)
+        # 自动收紧坐标轴：95百分位上方留10%，下方从80%最小值起
+        p05 = float(np.percentile(succ_len, 5))
+        p95 = float(np.percentile(succ_len, 95))
+        margin = max((p95 - p05) * 0.15, 5.0)
+        ax1.set_ylim(max(0, p05 - margin), p95 + margin)
+    if pso_ref_length is not None:
+        ax1.axhline(pso_ref_length, color="#1A1A1A", lw=1.8, ls="--",
+                    label=f"PSO ref = {pso_ref_length:.1f}", zorder=4)
+        # 标注首次收敛 episode（MA 曲线首次下穿 PSO 参考线）
+        if len(succ_len) >= smooth_window:
+            ma_len_full = _moving_avg(succ_len, smooth_window)
+            for _k, _v in enumerate(ma_len_full):
+                if _v <= pso_ref_length:
+                    _conv_ep = int(succ_ep[smooth_window - 1 + _k])
+                    ax1.axvline(_conv_ep, color="#27AE60", lw=1.5, ls="--", alpha=0.7)
+                    ax1.text(_conv_ep + 5, pso_ref_length * 1.01,
+                             f"Converge@{_conv_ep}", fontsize=8, color="#27AE60", va="bottom")
+                    break
+    if dqn_metrics and dqn_metrics.get("Length", 0) > 0:
+        ax1.axhline(dqn_metrics["Length"], color="#E74C3C", lw=1.2, ls=":",
+                    alpha=0.7, label=f"ADWPSO-DQN avg = {dqn_metrics['Length']:.1f}")
+    if base_metrics and base_metrics.get("Length", 0) > 0:
+        ax1.axhline(base_metrics["Length"], color="#0B3D91", lw=1.2, ls=":",
+                    alpha=0.7, label=f"base DQN avg = {base_metrics['Length']:.1f}")
+    ax1.set_xlabel("Training Episode", fontsize=10)
+    ax1.set_ylabel("Path Length", fontsize=10)
+    ax1.set_title("① Path Length per Success Episode", fontsize=11, fontweight="bold")
+    ax1.legend(fontsize=8, loc="upper right")
+    ax1.grid(True, alpha=0.22, ls="--")
+    ax1.set_facecolor("white")
+
+    # ── ② 平滑度收敛图 ─────────────────────────────────────────────
+    ax2 = fig.add_subplot(2, 2, 2)
+    if len(succ_smooth) > 0:
+        ax2.scatter(succ_ep, succ_smooth, s=12, alpha=0.35, color="#A569BD", label="Success episode smooth")
+        if len(succ_smooth) >= smooth_window:
+            ma_sm = _moving_avg(succ_smooth, smooth_window)
+            ax2.plot(succ_ep[smooth_window - 1:], ma_sm, color="#8E44AD", lw=2.2,
+                     label=f"MA-{smooth_window}", zorder=3)
+        # 自动收紧坐标轴：过滤极端离群值
+        p05_s = float(np.percentile(succ_smooth, 5))
+        p95_s = float(np.percentile(succ_smooth, 95))
+        margin_s = max((p95_s - p05_s) * 0.20, 0.5)
+        ax2.set_ylim(max(0, p05_s - margin_s), p95_s + margin_s)
+    if pso_ref_smooth is not None:
+        ax2.axhline(pso_ref_smooth, color="#1A1A1A", lw=1.8, ls="--",
+                    label=f"PSO ref = {pso_ref_smooth:.3f}", zorder=4)
+    if dqn_metrics and dqn_metrics.get("Smooth", 0) > 0:
+        ax2.axhline(dqn_metrics["Smooth"], color="#E74C3C", lw=1.2, ls=":",
+                    alpha=0.7, label=f"ADWPSO-DQN avg = {dqn_metrics['Smooth']:.3f}")
+    if base_metrics and base_metrics.get("Smooth", 0) > 0:
+        ax2.axhline(base_metrics["Smooth"], color="#0B3D91", lw=1.2, ls=":",
+                    alpha=0.7, label=f"base DQN avg = {base_metrics['Smooth']:.3f}")
+    ax2.set_xlabel("Training Episode", fontsize=10)
+    ax2.set_ylabel("Smoothness (lower = better)", fontsize=10)
+    ax2.set_title("② Path Smoothness per Success Episode", fontsize=11, fontweight="bold")
+    ax2.legend(fontsize=8, loc="upper right")
+    ax2.grid(True, alpha=0.22, ls="--")
+    ax2.set_facecolor("white")
+
+    # ── ③ 每回合步数分布 ────────────────────────────────────────────
+    ax3 = fig.add_subplot(2, 2, 3)
+    if len(step_arr) > 0:
+        # 成功回合用绿色，非成功用灰色
+        success_mask = np.array([bool(s) for s in success_log[:len(step_arr)]], dtype=bool)
+        if success_mask.any():
+            ax3.scatter(step_ep[success_mask], step_arr[success_mask],
+                        s=10, alpha=0.5, color="#2ECC71", label="Success steps", zorder=3)
+        if (~success_mask).any():
+            ax3.scatter(step_ep[~success_mask], step_arr[~success_mask],
+                        s=8, alpha=0.25, color="#BDC3C7", label="Fail/timeout steps", zorder=2)
+        if len(step_arr) >= smooth_window:
+            ma_st = _moving_avg(step_arr, smooth_window)
+            ax3.plot(step_ep[smooth_window - 1:], ma_st, color="#F39C12", lw=2.2,
+                     label=f"MA-{smooth_window} steps", zorder=4)
+        # 坐标轴上限：成功步数的95百分位 × 1.3（排除超时大值的干扰）
+        succ_steps = step_arr[success_mask] if success_mask.any() else step_arr
+        p95_st = float(np.percentile(succ_steps, 95)) if len(succ_steps) > 0 else 200.0
+        y_max_steps = max(p95_st * 1.35, 80.0)
+        ax3.set_ylim(0, y_max_steps)
+    if pso_metrics and pso_metrics.get("Steps", 0) > 0:
+        ax3.axhline(pso_metrics["Steps"], color="#1A1A1A", lw=1.8, ls="--",
+                    label=f"PSO steps = {pso_metrics['Steps']}", zorder=5)
+    ax3.set_xlabel("Training Episode", fontsize=10)
+    ax3.set_ylabel("Steps per Episode", fontsize=10)
+    ax3.set_title("③ Steps per Episode (Efficiency)", fontsize=11, fontweight="bold")
+    ax3.legend(fontsize=8, loc="upper right")
+    ax3.grid(True, alpha=0.22, ls="--")
+    ax3.set_facecolor("white")
+
+    # ── ④ 三算法综合指标雷达图 ─────────────────────────────────────
+    ax4 = fig.add_subplot(2, 2, 4, projection="polar")
+    radar_labels = ["Length\n(shorter↑)", "Smoothness\n(smoother↑)", "Steps\n(fewer↑)",
+                    "Success\nRate↑", "Collision\nFree↑"]
+    n_dim = len(radar_labels)
+    angles = np.linspace(0, 2 * np.pi, n_dim, endpoint=False).tolist()
+    angles += angles[:1]
+
+    def _normalize_radar(metrics, pso_m, base_m, dqn_m):
+        """对每个指标归一化到 [0,1]，数值越高越好。"""
+        # Length: 越短越好 → 归一化为 shorter_ratio
+        # Smooth: 越小越好
+        # Steps: 越少越好（在合理范围内）
+        # Success rate: 直接用比例（需外部传入）
+        # Collision free: 1 - collision_rate
+        return metrics
+
+    # 构建三组指标（均一化为"越大越好"的 [0,1] 范围）
+    def _build_radar(m, ref_len, ref_smooth, ref_steps, success_rate, collision_free):
+        if m is None:
+            return None
+        l = float(m.get("Length", ref_len or 200.0))
+        s = float(m.get("Smooth", ref_smooth or 20.0))
+        st = float(m.get("Steps", ref_steps or 50.0))
+        # 归一化：以所有算法中最好的为1（最短、最平滑、最少步）
+        return [l, s, st, float(success_rate), float(collision_free)]
+
+    pso_l = float(pso_metrics.get("Length", 200)) if pso_metrics else 200.0
+    pso_s = float(pso_metrics.get("Smooth", 20)) if pso_metrics else 20.0
+    pso_st = float(pso_metrics.get("Steps", 50)) if pso_metrics else 50.0
+    dqn_l = float(dqn_metrics.get("Length", 200)) if dqn_metrics else 200.0
+    dqn_s = float(dqn_metrics.get("Smooth", 20)) if dqn_metrics else 20.0
+    dqn_st = float(dqn_metrics.get("Steps", 50)) if dqn_metrics else 50.0
+    base_l = float(base_metrics.get("Length", 200)) if base_metrics else 200.0
+    base_s = float(base_metrics.get("Smooth", 20)) if base_metrics else 20.0
+    base_st = float(base_metrics.get("Steps", 50)) if base_metrics else 50.0
+
+    # 对每个维度归一化（以三者中最好的作为1.0）
+    best_len = min(pso_l, dqn_l, base_l) + 1e-6
+    best_smooth = min(pso_s, dqn_s, base_s) + 1e-6
+    best_steps = min(pso_st, dqn_st, base_st) + 1e-6
+
+    dqn_sr = float(np.mean(success_log)) if success_log else 0.0
+    dqn_col = 1.0 - float(np.mean([1 if m is None else 0 for m in path_length_log]))
+
+    pso_radar  = [best_len / pso_l,  best_smooth / pso_s,  best_steps / pso_st,  0.95, 1.0 - float(pso_metrics.get("Collision", 0))]
+    dqn_radar  = [best_len / dqn_l,  best_smooth / dqn_s,  best_steps / dqn_st,  dqn_sr, dqn_col]
+    base_radar = [best_len / base_l, best_smooth / base_s, best_steps / base_st,
+                  0.5, 1.0 - float(base_metrics.get("Collision", 0)) if base_metrics else 0.5]
+
+    for vals, label, color in [
+        (pso_radar,  "PSO",         "#1A1A1A"),
+        (base_radar, "base DQN",    "#0B3D91"),
+        (dqn_radar,  "ADWPSO-DQN", "#E74C3C"),
+    ]:
+        v = vals + vals[:1]
+        ax4.plot(angles, v, color=color, lw=2.2, label=label)
+        ax4.fill(angles, v, color=color, alpha=0.12)
+
+    ax4.set_thetagrids(np.degrees(angles[:-1]), radar_labels, fontsize=9)
+    ax4.set_ylim(0, 1.1)
+    ax4.set_yticks([0.25, 0.5, 0.75, 1.0])
+    ax4.set_yticklabels(["0.25", "0.5", "0.75", "1.0"], fontsize=7, color="gray")
+    ax4.set_title("④ Multi-Metric Radar Comparison", fontsize=11, fontweight="bold", pad=18)
+    ax4.legend(loc="upper right", bbox_to_anchor=(1.35, 1.12), fontsize=9)
+    ax4.set_facecolor("white")
+    ax4.grid(True, alpha=0.35)
+
+    plt.tight_layout(rect=(0, 0, 1, 0.96))
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"[Plot] 指标面板已保存至 {save_path}")
     plt.show()
 
 

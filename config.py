@@ -94,7 +94,7 @@ class Config:
         self.best_y = []
         self.epsilon_start = 0.6  # 开始时的epsilon值，完全随机探索
         self.epsilon_end = 0.01
-        self.epsilon_decay = 2500  # eplison update delay 控制epsilon从start衰减到end的速度，数值越小衰减越快
+        self.epsilon_decay = 8000  # eplison update delay 控制epsilon从start衰减到end的速度，数值越小衰减越快
 
         # —— ADW-PSO / DQN 三融合 ——
         self.pso_feature_dim = PSO_FEATURE_DIM
@@ -130,13 +130,17 @@ class Config:
         self.soft_update_tau = 0.005
         self.grad_clip = 10.0
         # 多尺度动作：步数效率奖励（scale>1 时额外给正向奖励，进一步激励大步长）
-        self.step_efficiency_bonus = 0.05
+        self.step_efficiency_bonus = 0.02
         # PSO 特征权重：由 apply_stage_schedule 按阶段写入；late 下界见 late_pso_feature_weight_min
         self.pso_feature_weight = 1.0
         # —— Late 阶段下界（抗遗忘：保留弱 PSO 通道，仅减弱导引而非切断）——
-        self.late_pso_feature_weight_min = 0.25
+        # PSO 特征代表几何信息（走廊距离/目标方向），是网络输入语言的一部分。
+        # 中期末 pso_feature_weight ≈ 0.5，后期保持同一尺度，防止输入分布偏移导致 Q 值崩溃。
+        self.late_pso_feature_weight_min = 0.5
         self.late_pso_batch_fraction_min = 0.10
-        self.late_lambda_pso_min = 0.03
+        # 后期 PSO shaping 接近零：允许 DQN 在 late stage 自由寻优，避免势函数拉力
+        # 引发"大步-小步矫正"锯齿行为导致累计转向角（smoothness）虚高。
+        self.late_lambda_pso_min = 0.005
         self.late_online_pre_prob_min = 0.005
         self.late_aux_bc_weight_min = 0.01
         self.late_guidance_base_prob_min = 0.08
