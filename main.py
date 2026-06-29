@@ -20,6 +20,7 @@ ADWPSO-DQN 程序入口与训练主循环。
 import math
 import os
 import random
+from collections import deque
 
 import numpy as np
 import torch
@@ -32,7 +33,7 @@ from baseDQN import (
     train_base_dqn,
     vanilla_config_from,
 )
-from ablation import run_ablation_experiments
+from ablation import run_ablation_experiments, run_diagnosis_ablation
 from config import Config
 from fusion_schedule import (
     apply_stage_schedule,
@@ -82,6 +83,7 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
     guidance_considered = 0
     guidance_applied = 0
     prev_stage = None
+    n_step = max(1, int(getattr(cfg, "n_step", 1)))
 
     sync_env_pso(env, pso_path, cfg)
 
@@ -129,11 +131,45 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         ep_reward = 0
         iter = 1
         episode_indices = []
+        nstep_queue = deque()
+
+        def _push_nstep_ready(force_flush: bool = False):
+            pushed = []
+            while nstep_queue and (force_flush or len(nstep_queue) >= n_step):
+                horizon = min(n_step, len(nstep_queue))
+                R = 0.0
+                done_n = False
+                next_s_n = nstep_queue[horizon - 1][3]
+                for k in range(horizon):
+                    _, _, r_k, next_s_k, d_k = nstep_queue[k]
+                    R += (cfg.gamma ** k) * float(r_k)
+                    next_s_n = next_s_k
+                    if bool(d_k):
+                        done_n = True
+                        horizon = k + 1
+                        break
+                s0, a0, _, _, _ = nstep_queue[0]
+                idx = agent.memory.push(
+                    s0,
+                    int(a0),
+                    float(R),
+                    next_s_n,
+                    bool(done_n),
+                    source="rl",
+                    guide_action=None,
+                    quality_score=0.0,
+                    priority=0.5,
+                )
+                pushed.append(int(idx))
+                nstep_queue.popleft()
+                if (not force_flush) and len(nstep_queue) < n_step:
+                    break
+            return pushed
 
         while not done:
             visit.append([env.x, env.y])
 
-            use_guide = guidance_on(agent, cfg)
+            use_guide = guidance_on(agent, cfg, env)
             action = agent.action_selection(
                 state.tolist(), env, use_pso_guidance=use_guide
             )
@@ -159,18 +195,16 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
             count += 1
             ep_reward += reward
 
-            push_idx = agent.memory.push(
-                state.tolist(),
-                action,
-                reward,
-                state1.tolist(),
-                done,
-                source="rl",
-                guide_action=None,
-                quality_score=0.0,
-                priority=0.5,
+            nstep_queue.append(
+                (
+                    state.tolist(),
+                    int(action),
+                    float(reward),
+                    state1.tolist(),
+                    bool(done),
+                )
             )
-            episode_indices.append(int(push_idx))
+            episode_indices.extend(_push_nstep_ready(force_flush=False))
 
             if pso_path is not None and random.random() < float(getattr(cfg, "online_pre_prob", 0.0)):
                 online_pre_total += push_online_pre_chain(
@@ -186,6 +220,8 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
             if iter % 8 == 0:
                 agent.update_net(env, is_beta=_is_beta)
             iter += 1
+
+        episode_indices.extend(_push_nstep_ready(force_flush=True))
 
         visit.append([env.target_x, env.target_y])
 
@@ -248,8 +284,9 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
                     n_steps=int(getattr(cfg, "fail_pre_inject", 6)),
                 )
 
-        # P0: 每个 episode 末执行软目标更新（Polyak averaging，τ 在 Config 中设置）
+        # P0: 每个 episode 末执行软目标更新 + 学习率余弦退火
         agent.soft_update_target()
+        agent.step_lr_scheduler()
 
         if (i_episode + 1) % 50 == 0 or i_episode == 0:
             guide_rate = (
@@ -324,46 +361,112 @@ def rollout_dqn_greedy(
     return np.asarray(path, dtype=float)
 
 
-def _evaluate_greedy_rollouts(
+def evaluate_n_rollouts(
     rollout_fn,
-    n_eval: int = 20,
+    n_eval: int = 300,
+    max_steps: int = 500,
 ):
     """
-    对给定 rollout 函数进行多次贪心评估，返回：
-    - avg_metrics: 平均长度/平均平滑度/平均步数
-    - rep_path_arr: 代表路径（优先成功且步数最少）
+    标准评估函数 —— 对齐论文口径指标：
+      - Number of Success    : n_eval 次中无碰撞、未超时、到达目标的次数
+      - Average Moving Step  : 仅成功回合的步数均值（步数越少路径越短）
+      - Average Path Length  : 仅成功回合的欧氏路径长度均值
+      - Average Smoothness   : 仅成功回合的平滑度均值（越小越平滑）
+
+    Parameters
+    ----------
+    rollout_fn : callable(env) -> np.ndarray
+        接受一个已重置的 Env，返回路径点数组 (T, 3)；由调用方闭包注入 agent/cfg/pso_path。
+    n_eval : int
+        评估总轮次，论文常用 300。
+    max_steps : int
+        单次 rollout 最大步数上限，与 max_steps_per_episode 对齐。
+
+    Returns
+    -------
+    metrics : dict
+        包含 SuccessCount / SuccessRate / AvgStep / AvgLength / AvgSmooth /
+        Steps / Length / Smooth（兼容旧字段名）以及 Collision 字段。
+    rep_path_arr : np.ndarray | None
+        代表路径（成功中步数最少的一条）。
     """
-    lengths, smooths, steps = [], [], []
+    success_steps, success_lengths, success_smooths = [], [], []
+    all_steps = []
+    n_success = 0
+    n_collision = 0
     best_steps = math.inf
     rep_path_arr = None
+    n_eval = max(1, int(n_eval))
 
-    for _ in range(max(1, int(n_eval))):
+    print(f"[Eval] 开始评估 {n_eval} 轮...", flush=True)
+    for i in range(n_eval):
+        if (i + 1) % 50 == 0 or i == 0:
+            print(f"[Eval] {i+1}/{n_eval}  success={n_success}  collision={n_collision}", flush=True)
         eval_env = Env()
-        path_arr = rollout_fn(eval_env)
+        try:
+            path_arr = rollout_fn(eval_env)
+        except Exception:
+            continue
         if path_arr is None or len(path_arr) <= 1:
             continue
 
         x = path_arr[:, 0].tolist()
         y = path_arr[:, 1].tolist()
         z = path_arr[:, 2].tolist()
-        lengths.append(float(path_length_3d(x, y, z)))
-        smooths.append(float(path_smoothness_3d(x, y, z)))
         cur_steps = int(max(len(x) - 1, 0))
-        steps.append(cur_steps)
+        all_steps.append(cur_steps)
 
-        reached = (x[-1], y[-1], z[-1]) == (eval_env.target_x, eval_env.target_y, eval_env.target_z)
-        if reached and cur_steps < best_steps:
-            best_steps = cur_steps
-            rep_path_arr = path_arr
-        elif rep_path_arr is None:
-            rep_path_arr = path_arr
+        reached = (
+            abs(float(x[-1]) - eval_env.target_x) < 1e-6
+            and abs(float(y[-1]) - eval_env.target_y) < 1e-6
+            and abs(float(z[-1]) - eval_env.target_z) < 1e-6
+        )
+        collided, _ = check_path_collision(eval_env, x, y, z)
+        timed_out = cur_steps >= max_steps
 
-    avg_metrics = {
-        "Length": float(np.mean(lengths)) if lengths else 0.0,
-        "Smooth": float(np.mean(smooths)) if smooths else 0.0,
-        "Steps": int(round(float(np.mean(steps)))) if steps else 0,
+        if collided:
+            n_collision += 1
+
+        if reached and not collided and not timed_out:
+            n_success += 1
+            ln = float(path_length_3d(x, y, z))
+            sm = float(path_smoothness_3d(x, y, z))
+            success_steps.append(cur_steps)
+            success_lengths.append(ln)
+            success_smooths.append(sm)
+            if cur_steps < best_steps:
+                best_steps = cur_steps
+                rep_path_arr = path_arr
+
+    avg_step   = float(np.mean(success_steps))   if success_steps   else 0.0
+    avg_length = float(np.mean(success_lengths)) if success_lengths else 0.0
+    avg_smooth = float(np.mean(success_smooths)) if success_smooths else 0.0
+
+    print(f"[Eval] 完成 {n_eval} 轮评估 → success={n_success}/{n_eval}  "
+          f"SR={n_success/n_eval*100:.1f}%  AvgStep={avg_step:.1f}  "
+          f"AvgLen={avg_length:.2f}  Collision={n_collision}", flush=True)
+    metrics = {
+        "SuccessCount":  n_success,
+        "SuccessRate":   float(n_success) / max(n_eval, 1),
+        "AvgStep":       avg_step,
+        "AvgLength":     avg_length,
+        "AvgSmooth":     avg_smooth,
+        "Collision":     n_collision,
+        # 兼容旧字段名
+        "Steps":         int(round(avg_step)),
+        "Length":        avg_length,
+        "Smooth":        avg_smooth,
     }
-    return avg_metrics, rep_path_arr
+    return metrics, rep_path_arr
+
+
+def _evaluate_greedy_rollouts(
+    rollout_fn,
+    n_eval: int = 20,
+):
+    """向后兼容包装，内部直接调用 evaluate_n_rollouts。"""
+    metrics, rep_path_arr = evaluate_n_rollouts(rollout_fn, n_eval=n_eval)
+    return metrics, rep_path_arr
 
 
 if __name__ == "__main__":
@@ -408,12 +511,32 @@ if __name__ == "__main__":
     }
 
     # 2) 教科书 Vanilla DQN 基线（无 PSO 融合）
+    # 环境变量 ADWPSO_SKIP_BASEDQN=1 可跳过训练并尝试从缓存加载上次结果
+    import json as _json
+    _BASE_CACHE = os.path.join(os.path.dirname(__file__), "basedqn_cache.json")
+    _SKIP_BASE  = os.environ.get("ADWPSO_SKIP_BASEDQN", "0").strip() == "1"
     RUN_BASE_DQN = True
 
     base_path_arr = None
     base_metrics = {"Length": 0.0, "Smooth": 0.0, "Steps": 0, "Collision": 0}
 
-    if RUN_BASE_DQN:
+    _cache_loaded = False
+    if _SKIP_BASE and os.path.isfile(_BASE_CACHE):
+        try:
+            _cached = _json.loads(open(_BASE_CACHE).read())
+            base_metrics  = _cached.get("metrics", base_metrics)
+            _path_list = _cached.get("path", None)
+            base_path_arr  = np.array(_path_list) if _path_list else None
+            _cache_loaded  = True
+            print(
+                f"\n[BaseDQN] 已加载缓存结果（跳过训练）：{_BASE_CACHE}\n"
+                f"[BaseDQN][Cache] AvgLength={base_metrics.get('AvgLength', 0):.2f}  "
+                f"SR={base_metrics.get('SuccessRate', 0)*100:.1f}%"
+            )
+        except Exception as _ce:
+            print(f"[BaseDQN] 缓存读取失败（将重新训练）: {_ce}")
+
+    if not _cache_loaded:
         try:
             print(f"\n{'=' * 6}训练 Vanilla DQN 基线（baseDQN.py）{'=' * 6}")
             base_cfg = vanilla_config_from(cfg)
@@ -426,15 +549,32 @@ if __name__ == "__main__":
             base_agent = BaseDQN(3, base_env.action_dim, base_cfg)
             train_base_dqn(base_cfg, base_env, base_agent)
 
-            base_metrics, base_path_arr = _evaluate_greedy_rollouts(
-                rollout_fn=lambda e: rollout_base_greedy(base_agent, e, max_steps=800),
-                n_eval=20,
+            _EVAL_N = 300
+            base_metrics, base_path_arr = evaluate_n_rollouts(
+                rollout_fn=lambda e: rollout_base_greedy(base_agent, e, max_steps=cfg.max_steps_per_episode),
+                n_eval=_EVAL_N,
+                max_steps=cfg.max_steps_per_episode,
             )
             if base_path_arr is not None and len(base_path_arr) > 1:
                 print(
-                    f"[BaseDQN][Greedy-Eval] avg_length={base_metrics['Length']:.2f}, "
-                    f"avg_steps={base_metrics['Steps']}"
+                    f"[BaseDQN][Eval-{_EVAL_N}] "
+                    f"SuccessCount={base_metrics['SuccessCount']}/{_EVAL_N}  "
+                    f"SuccessRate={base_metrics['SuccessRate']*100:.1f}%  "
+                    f"AvgStep(success)={base_metrics['AvgStep']:.1f}  "
+                    f"AvgLength={base_metrics['AvgLength']:.2f}  "
+                    f"Collision={base_metrics['Collision']}"
                 )
+                # 保存缓存，下次可用 ADWPSO_SKIP_BASEDQN=1 跳过
+                try:
+                    _json.dump(
+                        {"metrics": {k: (v.item() if hasattr(v, "item") else v)
+                                     for k, v in base_metrics.items()},
+                         "path": base_path_arr.tolist()},
+                        open(_BASE_CACHE, "w"),
+                    )
+                    print(f"[BaseDQN] 结果已缓存至 {_BASE_CACHE}")
+                except Exception as _se:
+                    print(f"[BaseDQN] 缓存写入失败（忽略）: {_se}")
             else:
                 print("[BaseDQN] no valid greedy rollout path for visualization.")
         except Exception as e:
@@ -474,14 +614,21 @@ if __name__ == "__main__":
             _pso_ref_len = train_result.get("pso_ref_length", None)
             _pso_ref_smooth = train_result.get("pso_ref_smooth", None)
 
-            dqn_metrics, dqn_path_arr = _evaluate_greedy_rollouts(
-                rollout_fn=lambda e: rollout_dqn_greedy(agent, e, cfg, pso_path=pso_path, max_steps=800),
-                n_eval=20,
+            _EVAL_N = 300
+            dqn_metrics, dqn_path_arr = evaluate_n_rollouts(
+                rollout_fn=lambda e: rollout_dqn_greedy(agent, e, cfg, pso_path=pso_path,
+                                                        max_steps=cfg.max_steps_per_episode),
+                n_eval=_EVAL_N,
+                max_steps=cfg.max_steps_per_episode,
             )
             if dqn_path_arr is not None and len(dqn_path_arr) > 1:
                 print(
-                    f"[ADWPSO-DQN][Greedy-Eval] avg_length={dqn_metrics['Length']:.2f}, "
-                    f"avg_steps={dqn_metrics['Steps']}"
+                    f"[ADWPSO-DQN][Eval-{_EVAL_N}] "
+                    f"SuccessCount={dqn_metrics['SuccessCount']}/{_EVAL_N}  "
+                    f"SuccessRate={dqn_metrics['SuccessRate']*100:.1f}%  "
+                    f"AvgStep(success)={dqn_metrics['AvgStep']:.1f}  "
+                    f"AvgLength={dqn_metrics['AvgLength']:.2f}  "
+                    f"Collision={dqn_metrics['Collision']}"
                 )
             else:
                 print("[DQN] No valid greedy rollout path for visualization.")
@@ -489,13 +636,14 @@ if __name__ == "__main__":
             # DQN 失败时不中断，仍然展示 PSO 路径图。
             print(f"[WARN] DQN stage failed, fallback to PSO-only visualization: {e}")
 
+    import datetime as _dt
+    _ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+
     if RUN_DQN and "train_result" in dir():
         try:
-            # base DQN 对比数据（若已训练）
             _base_compare = None
             if RUN_BASE_DQN and "base_agent" in dir():
                 try:
-                    from baseDQN import train_base_dqn as _tbdqn
                     _base_compare = {
                         "base DQN": {
                             "q": getattr(base_agent, "_ep_q_history", []),
@@ -505,17 +653,22 @@ if __name__ == "__main__":
                 except Exception:
                     _base_compare = None
 
+            _tc_path = f"training_curves_{_ts}.png"
+            print(f"[Plot] 正在生成训练曲线图 → {_tc_path}", flush=True)
             plot_training_curves(
                 _train_rewards,
                 q_val_log=_train_q,
                 success_log=_train_success,
                 algorithm_name="ADWPSO-DQN",
                 smooth_window=max(10, cfg.train_eps // 50),
+                save_path=_tc_path,
             )
         except Exception as _e:
             print(f"[WARN] plot_training_curves failed: {_e}")
 
         try:
+            _dash_path = f"metrics_dashboard_{_ts}.png"
+            print(f"[Plot] 正在生成指标面板图 → {_dash_path}", flush=True)
             plot_metrics_dashboard(
                 path_length_log=_train_path_len,
                 smooth_log=_train_smooth,
@@ -527,11 +680,15 @@ if __name__ == "__main__":
                 dqn_metrics=dqn_metrics,
                 base_metrics=base_metrics if RUN_BASE_DQN else None,
                 smooth_window=max(10, cfg.train_eps // 50),
+                save_path=_dash_path,
             )
         except Exception as _e:
             print(f"[WARN] plot_metrics_dashboard failed: {_e}")
 
         # run_ablation_experiments(cfg, env, pso_path, pso_stats)
+
+    _cmp_path = f"path_compare_{_ts}.png"
+    print(f"[Plot] 正在生成路径对比图（正视图+俯视图）→ {_cmp_path}", flush=True)
     plot_compare_3d(
         env,
         pso_path=pso_path,
@@ -540,5 +697,35 @@ if __name__ == "__main__":
         dqn_metrics=dqn_metrics,
         baseline_dqn_path=base_path_arr,
         baseline_dqn_metrics=base_metrics,
-        # view_mode="top",
+        save_path=_cmp_path,
     )
+    print(f"[Plot] 所有图已保存至当前目录，时间戳: {_ts}", flush=True)
+
+    # ── A1/A2 定向消融：诊断 ADWPSO-DQN 性能劣化原因 ──────────────
+    # 仅在 ADWPSO-DQN 指标劣于 base DQN 时自动触发（AvgLength 更长视为劣化）
+    _dqn_avg_len  = float(dqn_metrics.get("AvgLength",  dqn_metrics.get("Length",  0)))
+    _base_avg_len = float(base_metrics.get("AvgLength", base_metrics.get("Length", 0)))
+    if RUN_DQN and _dqn_avg_len > 0 and _base_avg_len > 0 and _dqn_avg_len > _base_avg_len:
+        print(
+            f"\n[Ablation] 检测到 ADWPSO-DQN(Length={_dqn_avg_len:.2f}) > "
+            f"base DQN(Length={_base_avg_len:.2f})，自动启动 A1/A2 消融诊断...",
+            flush=True,
+        )
+        try:
+            # ADWPSO_ABLATION_TRAIN_EPS 可控制消融轮次（默认 600，收敛快可设更低）
+            _ablation_eps_env = os.environ.get("ADWPSO_ABLATION_TRAIN_EPS", "").strip()
+            _ablation_eps = 600
+            if _ablation_eps_env:
+                try:
+                    _ablation_eps = max(200, int(_ablation_eps_env))
+                except ValueError:
+                    pass
+            run_diagnosis_ablation(
+                env=env,
+                pso_path=pso_path,
+                ref_metrics=dqn_metrics,
+                train_eps=_ablation_eps,
+                n_eval=50,
+            )
+        except Exception as _ae:
+            print(f"[WARN] 消融诊断失败: {_ae}")

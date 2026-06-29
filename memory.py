@@ -29,6 +29,12 @@ class ReplayBuffer:
         self.capacity = capacity
         self.buffer = []
         self.position = 0
+        self.priority_rho = 0.35
+        self.priority_eps = 1e-3
+
+    def set_priority_blend(self, rho: float = 0.35, eps: float = 1e-3):
+        self.priority_rho = float(np.clip(rho, 0.0, 1.0))
+        self.priority_eps = float(max(eps, 0.0))
 
     def push(self, state_linear, action, reward, next_state_linear, done,
              source="rl", guide_action=None, quality_score=0.0, priority=None):
@@ -143,7 +149,10 @@ class ReplayBuffer:
     def update_priorities(self, indices, new_priorities):
         for idx, pr in zip(indices, new_priorities):
             if 0 <= int(idx) < len(self.buffer):
-                self.buffer[int(idx)]["priority"] = float(max(pr, 1e-6))
+                old_pr = float(self.buffer[int(idx)]["priority"])
+                td_pr = float(max(pr, 1e-6))
+                blended = (1.0 - self.priority_rho) * td_pr + self.priority_rho * old_pr + self.priority_eps
+                self.buffer[int(idx)]["priority"] = float(max(blended, 1e-6))
 
     def __len__(self):
         return len(self.buffer)

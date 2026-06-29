@@ -55,8 +55,10 @@ def sync_env_pso(env: Env, pso_path: np.ndarray, cfg: Config) -> None:
     env.use_pso_reward = bool(getattr(cfg, "use_pso_reward", True))
     env.turn_penalty_weight = float(getattr(cfg, "turn_penalty_weight", 0.08))
     env.reverse_penalty = float(getattr(cfg, "reverse_penalty", 0.12))
+    env.scale_switch_penalty = float(getattr(cfg, "scale_switch_penalty", 0.03))
     env._rl_gamma = float(getattr(cfg, "gamma", 0.9))
     env._step_efficiency_bonus = float(getattr(cfg, "step_efficiency_bonus", 0.05))
+    env.z_progress_penalty_weight = float(getattr(cfg, "z_progress_penalty_weight", 0.0))
 
 
 def augment_state(
@@ -71,8 +73,8 @@ def augment_state(
     pso_feature_weight（由 apply_stage_schedule 写入 cfg）：
       - early stage ≈ 1.0：PSO 特征全量输入
       - middle stage ≈ 0.5：半自主，仍保留走廊感知
-      - late  stage ≥ late_pso_feature_weight_min（默认 0.25）：弱化但不切断，
-        避免输入分布突变；导引由 guidance_risk_only 负责“仅风险纠偏”。
+      - late  stage ≥ late_pso_feature_weight_min（默认 0.05）：极弱输入，
+        防止输入分布突变的同时，不再对 Q 值产生明显的 PSO 方向偏置。
     """
     x, y, z = float(raw_state[0]), float(raw_state[1]), float(raw_state[2])
     if pso_path is not None and len(pso_path) >= 2 and bool(getattr(cfg, "use_pso_state", True)):
@@ -139,18 +141,42 @@ def push_online_pre_chain(
     return added
 
 
-def guidance_on(agent: DQN, cfg: Config) -> bool:
-    # 训练最早期先让 DQN 学基本可行动作，避免直接被路径导引“接管”
+def guidance_on(agent: DQN, cfg: Config, env: "Env | None" = None) -> bool:
+    """
+    判断当前步是否采用 PSO 引导动作。
+
+    决策链（任一条件不满足即关闭引导）：
+    1. warmup 期：完全随机探索，不引导
+    2. epsilon 已衰减到低值：DQN 已收敛，不再需要外部引导
+    3. 近终点保护：agent 距终点 < guidance_goal_cutoff 时强制关闭。
+       原因：PSO 路径最后几个 waypoint 方向与"直奔目标"方向不一致，
+       此时 compute_label_from_path 会把 agent 导向 PSO 的最末 waypoint
+       而非目标，产生"路径末端外扩-回拉"拐弯（图中红线末端弯圈）。
+    4. 概率采样：base_prob 随帧数指数衰减，base_prob=0 时直接短路跳过
+    """
+    # 1. warmup
     if agent.frame_idx < int(getattr(cfg, "warmup_pure_rl_steps", 0)):
         return False
 
+    # 2. epsilon 阈值
     eps_now = agent.epsilon(agent.frame_idx)
     if eps_now <= float(getattr(cfg, "guidance_epsilon_threshold", 0.55)):
         return False
 
-    # 导引概率随帧数衰减，避免后期过度依赖 PSO
-    base_p = float(getattr(cfg, "guidance_base_prob", 0.35))
-    min_p = float(getattr(cfg, "guidance_min_prob", 0.02))
+    # 3. 近终点保护：禁止在接近目标时引导，防止 PSO waypoint 产生末端拐弯
+    cutoff = float(getattr(cfg, "guidance_goal_cutoff", 15.0))
+    if cutoff > 0.0 and env is not None:
+        dx = float(getattr(env, "x", 0.0)) - float(getattr(env, "target_x", 0.0))
+        dy = float(getattr(env, "y", 0.0)) - float(getattr(env, "target_y", 0.0))
+        dz = float(getattr(env, "z", 0.0)) - float(getattr(env, "target_z", 0.0))
+        if math.sqrt(dx * dx + dy * dy + dz * dz) < cutoff:
+            return False
+
+    # 4. 概率采样（base_prob=0 时直接返回 False，无需计算）
+    base_p = float(getattr(cfg, "guidance_base_prob", 0.0))
+    min_p = float(getattr(cfg, "guidance_min_prob", 0.0))
+    if base_p <= 0.0:
+        return False
     decay = max(float(getattr(cfg, "guidance_decay_frames", 12000)), 1.0)
     p = min_p + (base_p - min_p) * math.exp(-float(agent.frame_idx) / decay)
     return random.random() < float(np.clip(p, min_p, base_p))
@@ -173,7 +199,7 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
     Early [0, b1]: PSO 引导探索 + 强示范注入
     Middle [b1, b2]: 逐步降低导引，保留 PSO 特征/示范以学习半自主策略
     Late [b2, 1.0]: DQN 主导 + guidance_risk_only 局部纠偏；
-      保留 PSO 特征与少量示范样本（非“完全切断 PSO”），避免观测分布突变与灾难性遗忘。
+      保留 PSO 特征与少量示范样本（非"完全切断 PSO"），避免观测分布突变与灾难性遗忘。
     """
     progress = float(i_episode + 1) / max(float(cfg.train_eps), 1.0)
     b1, b2 = getattr(cfg, "stage_boundaries", (0.30, 0.70))
@@ -191,17 +217,17 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
         mid_val = _sigmoid_lerp(v_e, v_m, progress, center=b1)
         return _sigmoid_lerp(mid_val, v_l, progress, center=b2)
 
-    # Late 阶段终点取自 Config 下界，避免“观测/奖励/回放”同时断崖式切换
+    # Late 阶段终点取自 Config 下界，避免"观测/奖励/回放"同时断崖式切换
     late_lambda = float(getattr(cfg, "late_lambda_pso_min", 0.03))
     late_online_pre = float(getattr(cfg, "late_online_pre_prob_min", 0.005))
     late_batch = float(getattr(cfg, "late_pso_batch_fraction_min", 0.10))
     late_aux_bc = float(getattr(cfg, "late_aux_bc_weight_min", 0.01))
-    late_guide_base = float(getattr(cfg, "late_guidance_base_prob_min", 0.08))
-    late_guide_min = float(getattr(cfg, "late_guidance_min_prob_min", 0.02))
+    late_guide_base = float(getattr(cfg, "late_guidance_base_prob_min", 0.0))
+    late_guide_min = float(getattr(cfg, "late_guidance_min_prob_min", 0.0))
     late_fail_pre = float(getattr(cfg, "late_fail_pre_inject_min", 4.0))
-    late_feat_w = float(getattr(cfg, "late_pso_feature_weight_min", 0.25))
+    late_feat_w = float(getattr(cfg, "late_pso_feature_weight_min", 0.05))
 
-    cfg.lambda_pso = blend(0.12, 0.08, late_lambda)
+    cfg.lambda_pso = blend(0.04, 0.02, late_lambda)
     cfg.online_pre_prob = blend(0.030, 0.010, late_online_pre)
     cfg.pso_batch_fraction = blend(0.35, 0.20, late_batch)
     cfg.aux_bc_weight = blend(0.08, 0.03, late_aux_bc)
@@ -212,11 +238,37 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
     cfg.fail_pre_inject = max(1, round(blend(8.0, 4.0, late_fail_pre)))
     cfg.turn_penalty_weight = blend(0.05, 0.08, 0.12)
     cfg.reverse_penalty = blend(0.08, 0.12, 0.18)
+    cfg.scale_switch_penalty = blend(0.02, 0.03, 0.05)
     cfg.pso_feature_weight = blend(1.0, 0.5, late_feat_w)
 
+    # Ablation switches must be applied after the stage interpolation; otherwise
+    # the schedule silently re-enables the module being tested.
+    if bool(getattr(cfg, "ablate_no_pso_reward", False)) or not bool(getattr(cfg, "use_pso_reward", True)):
+        cfg.lambda_pso = 0.0
+    if bool(getattr(cfg, "ablate_no_online_pre", False)):
+        cfg.online_pre_prob = 0.0
+    if bool(getattr(cfg, "ablate_no_pso_replay", False)):
+        cfg.pso_batch_fraction = 0.0
+    if bool(getattr(cfg, "ablate_no_aux_bc", False)):
+        cfg.aux_bc_weight = 0.0
+    if bool(getattr(cfg, "ablate_no_guidance", False)):
+        cfg.guidance_base_prob = 0.0
+        cfg.guidance_min_prob = 0.0
+
+    # 在线 PRE 全局开关：use_online_pre=False 时无论阶段调度输出什么概率，均归零
+    if not bool(getattr(cfg, "use_online_pre", True)):
+        cfg.online_pre_prob = 0.0
+
+    # PSO 批次比例：early/middle 起始值从 0.35/0.20 降至 0.15/0.10
+    # 减少回放池中 PSO 示范样本的比重，降低 DQN 对 PSO 路线的偏置
+    if not bool(getattr(cfg, "ablate_no_pso_replay", False)):
+        cfg.pso_batch_fraction = blend(0.15, 0.10, late_batch)
+
     env.lambda_pso = float(cfg.lambda_pso)
+    env.use_pso_reward = bool(getattr(cfg, "use_pso_reward", True))
     env.turn_penalty_weight = float(cfg.turn_penalty_weight)
     env.reverse_penalty = float(cfg.reverse_penalty)
+    env.scale_switch_penalty = float(cfg.scale_switch_penalty)
     env._rl_gamma = float(getattr(cfg, "gamma", 0.9))
     cfg.current_stage = stage
     return stage

@@ -20,6 +20,101 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from matplotlib.patches import Rectangle, Circle
 
 
+# ── B 样条路径平滑 ────────────────────────────────────────────────
+def _catmull_rom_smooth(pts: np.ndarray, n_out: int = 400) -> np.ndarray:
+    """纯 numpy Catmull-Rom 样条插值（三次、C1 连续，过所有控制点）。"""
+    n = len(pts)
+    if n < 4:
+        # 直接线性插值
+        t_raw = np.linspace(0, 1, n)
+        t_new = np.linspace(0, 1, n_out)
+        return np.column_stack([np.interp(t_new, t_raw, pts[:, d]) for d in range(3)])
+
+    n_seg      = n - 1
+    pts_per_seg = max(2, n_out // n_seg)
+    result = []
+    for i in range(n_seg):
+        p0 = pts[max(0,     i - 1)]
+        p1 = pts[i]
+        p2 = pts[i + 1]
+        p3 = pts[min(n - 1, i + 2)]
+        # 最后一段包含终点
+        num = pts_per_seg + (1 if i == n_seg - 1 else 0)
+        t   = np.linspace(0, 1, num)
+        t2, t3 = t**2, t**3
+        # Catmull-Rom 矩阵展开（alpha = 0.5）
+        seg = 0.5 * (
+            2.0 * p1
+            + (-p0 + p2)              * t[:, None]
+            + (2*p0 - 5*p1 + 4*p2 - p3) * t2[:, None]
+            + (-p0 + 3*p1 - 3*p2 + p3)  * t3[:, None]
+        )
+        result.append(seg)
+
+    return np.vstack(result)
+
+
+def smooth_path_bspline(path: np.ndarray,
+                        n_out: int = 400,
+                        s_factor: float = 2.0,
+                        k: int = 3) -> np.ndarray:
+    """对三维离散路径做平滑，返回密集的平滑曲线点集。
+
+    优先使用 scipy.interpolate.splprep（B 样条），不可用时
+    自动降级到纯 numpy 的 Catmull-Rom 样条（C1 连续，效果相当）。
+
+    Parameters
+    ----------
+    path      : shape (N, 3) 的原始路径
+    n_out     : 输出点数（越大越光滑）
+    s_factor  : scipy B 样条平滑强度系数，s = N * s_factor；0 为插值
+    k         : 样条阶次（仅 scipy 路径使用），3 = 三次
+    """
+    pts = np.asarray(path, dtype=float)
+    if len(pts) < 4:
+        return pts
+
+    # 去掉相邻重复点
+    diff = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    keep = np.concatenate([[True], diff > 1e-6])
+    pts  = pts[keep]
+    if len(pts) < 4:
+        return pts
+
+    # ── 优先 scipy B 样条 ──────────────────────────────────────
+    try:
+        from scipy.interpolate import splprep, splev
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+        s = len(pts) * s_factor
+        tck, _ = splprep([x, y, z], s=s, k=k)
+        u_new = np.linspace(0, 1, n_out)
+        xs, ys, zs = splev(u_new, tck)
+        return np.column_stack([xs, ys, zs])
+    except Exception:
+        pass
+
+    # ── 降级：纯 numpy Catmull-Rom ─────────────────────────────
+    return _catmull_rom_smooth(pts, n_out)
+
+
+def _path_metrics_from_smooth(smooth: np.ndarray) -> dict:
+    """从平滑路径计算长度和平滑度（供表格展示）。"""
+    if len(smooth) < 2:
+        return {"Length": 0.0, "Smooth": 0.0}
+    segs  = np.diff(smooth, axis=0)
+    lens  = np.linalg.norm(segs, axis=1)
+    length = float(lens.sum())
+
+    # 相邻段夹角之和（弧度）
+    norms = lens[:-1] * lens[1:]
+    valid = norms > 1e-12
+    cos_a = np.clip(
+        np.einsum('ij,ij->i', segs[:-1][valid], segs[1:][valid]) / norms[valid],
+        -1.0, 1.0)
+    smooth_val = float(np.arccos(cos_a).sum()) if valid.any() else 0.0
+    return {"Length": length, "Smooth": smooth_val}
+
+
 # ── 内部辅助（供旧代码兼容性，不在主绘图中调用）────────────────
 def _draw_cylinder_3d(ax, c, color):
     cx, cy, r = c["cx"], c["cy"], c["r"]
@@ -86,33 +181,10 @@ _PATH_STYLES = {
 
 
 # ─────────────────────────────────────────────────────────────────
-# 主绘图函数：单 3D 视图 + 统一障碍色 + 两条实线路径 + 指标表格
+# 内部辅助：在单个 3D axes 上绘制障碍物与路径
 # ─────────────────────────────────────────────────────────────────
-def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
-                    dqn_path: np.ndarray = None, dqn_metrics: dict = None,
-                    baseline_dqn_path: np.ndarray = None,
-                    baseline_dqn_metrics: dict = None,
-                    show_xy_shadow: bool = True,
-                    ortho: bool = False,
-                    view_mode: str = "perspective"):
-    """
-    三路路径对比图：PSO / ADWPSO-DQN（融合版 K2）/ 基础 DQN（K1 消融臂）。
-    baseline_dqn_path / baseline_dqn_metrics：纯 DQN 对比路径，可选。
-    """
-    sx, sy, sz = env.start
-    gx, gy, gz = env.goal
-    xmin = getattr(env, 'x_min', 0);  xmax = getattr(env, 'x_max', 100)
-    ymin = getattr(env, 'y_min', 0);  ymax = getattr(env, 'y_max', 100)
-    zmin = getattr(env, 'z_min', 0);  zmax = getattr(env, 'z_max', 100)
-
-    # ── 画布 ─────────────────────────────────────────────────────
-    fig = plt.figure(figsize=(10, 8.5))
-    fig.patch.set_facecolor('white')
-    ax  = fig.add_subplot(111, projection='3d')
-    ax.set_facecolor('white')
-
-    # ── 障碍物：统一灰蓝，和参考图一致 ───────────────────────────
-    for idx, c in enumerate(env.cylinders):
+def _draw_obstacles_on_ax(ax, env):
+    for c in env.cylinders:
         cx, cy, r = c["cx"], c["cy"], c["r"]
         z0, z1    = c["z_min"], c["z_max"]
 
@@ -124,7 +196,6 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
         ax.plot_surface(X, Y, Z, color=_CYL_COLOR, alpha=0.30,
                         linewidth=0, antialiased=True)
 
-        # 顶盖
         ct  = np.linspace(0, 2 * np.pi, 60)
         cpx = cx + r * np.cos(ct)
         cpy = cy + r * np.sin(ct)
@@ -132,67 +203,63 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
             [list(zip(cpx, cpy, np.full_like(cpx, z1)))],
             alpha=0.22, linewidth=0, facecolor=_CYL_COLOR)
         ax.add_collection3d(cap)
-
-        # 轮廓线（增强立体感）
         ax.plot(cpx, cpy, np.full_like(cpx, z1),
                 color=_CYL_COLOR, lw=0.9, alpha=0.55)
         ax.plot(cpx, cpy, np.full_like(cpx, z0),
                 color=_CYL_COLOR, lw=0.9, alpha=0.55)
 
-    # ── 底面投影（浅色参考，可选）────────────────────────────────
+
+def _draw_paths_on_ax(ax, env, pso_path, dqn_smooth, baseline_smooth,
+                      show_xy_shadow, zmin,
+                      smooth_dqn_metrics_ref, smooth_baseline_metrics_ref):
+    sx, sy, sz = env.start
+    gx, gy, gz = env.goal
+
     if show_xy_shadow:
         if pso_path is not None and len(pso_path) > 0:
             ax.plot(pso_path[:, 0], pso_path[:, 1],
                     np.full(len(pso_path), float(zmin)),
                     color=_COL_PSO, lw=1.0, alpha=0.18, zorder=1)
-        if dqn_path is not None and len(dqn_path) > 0:
-            ax.plot(dqn_path[:, 0], dqn_path[:, 1],
-                    np.full(len(dqn_path), float(zmin)),
+        if dqn_smooth is not None and len(dqn_smooth) > 0:
+            ax.plot(dqn_smooth[:, 0], dqn_smooth[:, 1],
+                    np.full(len(dqn_smooth), float(zmin)),
                     color=_COL_DQN, lw=1.0, alpha=0.18, zorder=1)
-        if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
-            ax.plot(baseline_dqn_path[:, 0], baseline_dqn_path[:, 1],
-                    np.full(len(baseline_dqn_path), float(zmin)),
+        if baseline_smooth is not None and len(baseline_smooth) > 0:
+            ax.plot(baseline_smooth[:, 0], baseline_smooth[:, 1],
+                    np.full(len(baseline_smooth), float(zmin)),
                     color=_COL_BASELINE, lw=1.0, alpha=0.15, zorder=1)
 
-    # ── PSO 路径：实线 ───────────────────────────────────────────
     if pso_path is not None and len(pso_path) > 0:
         px, py, pz = pso_path[:, 0], pso_path[:, 1], pso_path[:, 2]
-        ax.plot(px, py, pz,
-                color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
+        ax.plot(px, py, pz, color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
                 label="PSO", zorder=5)
-        ax.scatter(px, py, pz,
-                   color=_COL_PSO, s=16, zorder=6, alpha=0.65)
+        ax.scatter(px, py, pz, color=_COL_PSO, s=16, zorder=6, alpha=0.65)
 
-    # ── base DQN 基线路径：深蓝色实线 ────────────────────────────
-    if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
-        bx, by, bz = baseline_dqn_path[:, 0], baseline_dqn_path[:, 1], baseline_dqn_path[:, 2]
-        ax.plot(bx, by, bz,
-                color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95,
+    if baseline_smooth is not None and len(baseline_smooth) > 0:
+        bx, by, bz = baseline_smooth[:, 0], baseline_smooth[:, 1], baseline_smooth[:, 2]
+        ax.plot(bx, by, bz, color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95,
                 label="base DQN", zorder=5)
 
-    # ── ADWPSO-DQN 路径（K2）：红色实线 ─────────────────────────
-    if dqn_path is not None and len(dqn_path) > 0:
-        dx_, dy_, dz_ = dqn_path[:, 0], dqn_path[:, 1], dqn_path[:, 2]
-        ax.plot(dx_, dy_, dz_,
-                color=_COL_DQN, lw=2.2, ls='-', alpha=0.92,
+    if dqn_smooth is not None and len(dqn_smooth) > 0:
+        dx_, dy_, dz_ = dqn_smooth[:, 0], dqn_smooth[:, 1], dqn_smooth[:, 2]
+        ax.plot(dx_, dy_, dz_, color=_COL_DQN, lw=2.2, ls='-', alpha=0.92,
                 label="ADWPSO-DQN", zorder=6)
 
-    # ── 起终点 ───────────────────────────────────────────────────
     ax.scatter(sx, sy, sz, s=80,  c='#2ECC71', marker='o',
-               zorder=10, label='Start',
-               edgecolors='white', linewidths=1.2)
+               zorder=10, label='Start', edgecolors='white', linewidths=1.2)
     ax.scatter(gx, gy, gz, s=100, c='#E74C3C', marker='*',
-               zorder=10, label='Goal',
-               edgecolors='white', linewidths=0.8)
+               zorder=10, label='Goal', edgecolors='white', linewidths=0.8)
 
-    # ── 坐标轴与外观 ─────────────────────────────────────────────
+
+def _style_3d_ax(ax, xmin, xmax, ymin, ymax, zmin, zmax,
+                 elev, azim, ortho=False):
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(ymin, ymax)
     ax.set_zlim(zmin, zmax)
-    ax.set_xlabel("X", fontsize=10, labelpad=6)
-    ax.set_ylabel("Y", fontsize=10, labelpad=6)
-    ax.set_zlabel("Z", fontsize=10, labelpad=6)
-    ax.tick_params(labelsize=8)
+    ax.set_xlabel("X Axis", fontsize=9, labelpad=5)
+    ax.set_ylabel("Y Axis", fontsize=9, labelpad=5)
+    ax.set_zlabel("Z Axis", fontsize=9, labelpad=5)
+    ax.tick_params(labelsize=7)
     ax.xaxis.pane.fill = False
     ax.yaxis.pane.fill = False
     ax.zaxis.pane.fill = False
@@ -200,92 +267,225 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
     ax.yaxis.pane.set_edgecolor('0.82')
     ax.zaxis.pane.set_edgecolor('0.82')
     ax.grid(True, alpha=0.22, linestyle='-', linewidth=0.5)
-
-    # 视角
-    if isinstance(view_mode, str) and view_mode.lower() in {"top", "topdown", "top-down"}:
-        try:
-            ax.view_init(elev=90, azim=-90)
-        except Exception:
-            pass
-    else:
-        ax.view_init(elev=22, azim=-55)
-
+    ax.view_init(elev=elev, azim=azim)
     if ortho:
         try:
             ax.set_proj_type('ortho')
         except Exception:
             pass
-
     try:
         ax.set_box_aspect([xmax - xmin, ymax - ymin, zmax - zmin])
     except Exception:
         pass
 
-    ax.legend(loc='upper left', fontsize=10,
-              framealpha=0.88, edgecolor='0.72', fancybox=True)
 
-    # ── 指标对比表格（图下方）────────────────────────────────────
-    # Smooth/Steps = 每步平均转向角（rad/step），更公平反映转向质量
+# ─────────────────────────────────────────────────────────────────
+# 主绘图函数：正视图 + 俯视图 + 指标表格
+# ─────────────────────────────────────────────────────────────────
+def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
+                    dqn_path: np.ndarray = None, dqn_metrics: dict = None,
+                    baseline_dqn_path: np.ndarray = None,
+                    baseline_dqn_metrics: dict = None,
+                    show_xy_shadow: bool = True,
+                    ortho: bool = False,
+                    view_mode: str = "perspective",
+                    save_path: str = None):
+    """
+    三路路径对比图：PSO / ADWPSO-DQN（融合版 K2）/ 基础 DQN（K1 消融臂）。
+    同时输出正视图（透视角）和俯视图（top-down）两个子图，外加指标表格。
+    """
+    sx, sy, sz = env.start
+    gx, gy, gz = env.goal
+    xmin = getattr(env, 'x_min', 0);  xmax = getattr(env, 'x_max', 100)
+    ymin = getattr(env, 'y_min', 0);  ymax = getattr(env, 'y_max', 100)
+    zmin = getattr(env, 'z_min', 0);  zmax = getattr(env, 'z_max', 100)
+
+    # ── 提前平滑路径（两个视图复用）────────────────────────────────
+    _smooth_baseline_metrics = None
+    _bsp = None
+    if baseline_dqn_path is not None and len(baseline_dqn_path) > 0:
+        _bsp = smooth_path_bspline(baseline_dqn_path, n_out=400, s_factor=1.5)
+        _smooth_baseline_metrics = _path_metrics_from_smooth(_bsp)
+
+    _smooth_dqn_metrics = None
+    _dsp = None
+    if dqn_path is not None and len(dqn_path) > 0:
+        _dsp = smooth_path_bspline(dqn_path, n_out=400, s_factor=2.0)
+        _smooth_dqn_metrics = _path_metrics_from_smooth(_dsp)
+
+    # ── 画布：左侧 3D 正视图 + 右侧 2D 俯视图 + 下方表格 ─────────
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Circle as _MplCircle
+    fig = plt.figure(figsize=(18, 9))
+    fig.patch.set_facecolor('white')
+    gs = GridSpec(2, 2, figure=fig,
+                  height_ratios=[7, 1.4],
+                  width_ratios=[1, 1],
+                  hspace=0.12, wspace=0.08)
+
+    ax_front = fig.add_subplot(gs[0, 0], projection='3d')
+    ax_top   = fig.add_subplot(gs[0, 1])          # 真正的 2D 平面坐标系
+    ax_front.set_facecolor('white')
+    ax_top.set_facecolor('white')
+    _ax_tbl  = fig.add_subplot(gs[1, :])
+    _ax_tbl.axis('off')
+
+    # ── 左侧：3D 正视图 ─────────────────────────────────────────────
+    _draw_obstacles_on_ax(ax_front, env)
+    _draw_paths_on_ax(
+        ax_front, env, pso_path, _dsp, _bsp,
+        show_xy_shadow, zmin,
+        _smooth_dqn_metrics, _smooth_baseline_metrics,
+    )
+    _style_3d_ax(ax_front, xmin, xmax, ymin, ymax, zmin, zmax,
+                 elev=22, azim=-55, ortho=ortho)
+    ax_front.legend(loc='upper left', fontsize=9,
+                    framealpha=0.88, edgecolor='0.72', fancybox=True)
+    ax_front.set_title("(a) Perspective View",
+                       fontsize=11, fontweight='bold', pad=8)
+
+    # ── 右侧：2D 俯视图（XY 平面投影）──────────────────────────────
+    # 障碍物：圆形截面（从正上方看圆柱为圆）
+    for c in env.cylinders:
+        circ = _MplCircle((c["cx"], c["cy"]), c["r"],
+                          facecolor=_CYL_COLOR, alpha=0.30, linewidth=0)
+        ax_top.add_patch(circ)
+        circ_edge = _MplCircle((c["cx"], c["cy"]), c["r"],
+                               fill=False, edgecolor=_CYL_COLOR,
+                               linewidth=0.9, alpha=0.55)
+        ax_top.add_patch(circ_edge)
+
+    # 路径 XY 投影
+    if pso_path is not None and len(pso_path) > 0:
+        ax_top.plot(pso_path[:, 0], pso_path[:, 1],
+                    color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
+                    label="PSO", zorder=5)
+        ax_top.scatter(pso_path[:, 0], pso_path[:, 1],
+                       color=_COL_PSO, s=16, zorder=6, alpha=0.65)
+
+    if _bsp is not None and len(_bsp) > 0:
+        ax_top.plot(_bsp[:, 0], _bsp[:, 1],
+                    color=_COL_BASELINE, lw=2.2, ls='-', alpha=0.95,
+                    label="base DQN", zorder=5)
+
+    if _dsp is not None and len(_dsp) > 0:
+        ax_top.plot(_dsp[:, 0], _dsp[:, 1],
+                    color=_COL_DQN, lw=2.2, ls='-', alpha=0.92,
+                    label="ADWPSO-DQN", zorder=6)
+
+    ax_top.scatter(sx, sy, s=80, c='#2ECC71', marker='o',
+                   zorder=10, label='Start',
+                   edgecolors='white', linewidths=1.2)
+    ax_top.scatter(gx, gy, s=100, c='#E74C3C', marker='*',
+                   zorder=10, label='Goal',
+                   edgecolors='white', linewidths=0.8)
+
+    ax_top.set_xlim(xmin, xmax)
+    ax_top.set_ylim(ymin, ymax)
+    ax_top.set_aspect('equal')
+    ax_top.set_xlabel("X Axis", fontsize=9)
+    ax_top.set_ylabel("Y Axis", fontsize=9)
+    ax_top.tick_params(labelsize=7)
+    ax_top.grid(True, alpha=0.22, linestyle='-', linewidth=0.5)
+    ax_top.legend(loc='upper left', fontsize=9,
+                  framealpha=0.88, edgecolor='0.72', fancybox=True)
+    ax_top.set_title("(b) Top-Down XY View",
+                     fontsize=11, fontweight='bold', pad=8)
+
+    # ── 指标对比表格（图下方，去掉 Success Rate / Collision）────────
     def _norm_smooth(m):
-        st = float(m.get("Steps", 0))
-        sm = float(m.get("Smooth", 0))
+        """每步平均转向角 (rad/step)，归一化后可跨步数比较平滑质量。"""
+        st = float(m.get("Steps", 0) or m.get("AvgStep", 0))
+        sm = float(m.get("Smooth", 0) or m.get("AvgSmooth", 0))
         return f"{sm / st:.3f}" if st > 0 else "N/A"
 
-    rows, cols_hdr = [], ["Algorithm", "Avg Length", "Avg Smooth", "Smooth/Step", "Avg Steps"]
+    cols_hdr = [
+        "Algorithm", "Avg Length", "Avg Smooth",
+        "Smooth/Step", "Avg Steps",
+    ]
+    rows = []
+
     if pso_metrics:
         rows.append([
             "PSO",
             f"{pso_metrics.get('Length', 0):.2f}",
             f"{pso_metrics.get('Smooth', 0):.3f}",
             _norm_smooth(pso_metrics),
-            str(pso_metrics.get('Steps', 0)),
+            str(pso_metrics.get("Steps", 0)),
         ])
-    if baseline_dqn_metrics and baseline_dqn_metrics.get("Steps", 0) > 0:
+    if baseline_dqn_metrics and (
+        baseline_dqn_metrics.get("Steps", 0) > 0
+        or baseline_dqn_metrics.get("AvgStep", 0) > 0
+    ):
+        _b_len = (_smooth_baseline_metrics["Length"]
+                  if _smooth_baseline_metrics
+                  else baseline_dqn_metrics.get('Length', baseline_dqn_metrics.get('AvgLength', 0)))
+        _b_sm  = (_smooth_baseline_metrics["Smooth"]
+                  if _smooth_baseline_metrics
+                  else baseline_dqn_metrics.get('Smooth', baseline_dqn_metrics.get('AvgSmooth', 0)))
         rows.append([
             "base DQN",
-            f"{baseline_dqn_metrics.get('Length', 0):.2f}",
-            f"{baseline_dqn_metrics.get('Smooth', 0):.3f}",
+            f"{_b_len:.2f}",
+            f"{_b_sm:.3f}",
             _norm_smooth(baseline_dqn_metrics),
-            str(baseline_dqn_metrics.get('Steps', 0)),
+            str(baseline_dqn_metrics.get("Steps", baseline_dqn_metrics.get("AvgStep", 0))),
         ])
-    if dqn_metrics and dqn_metrics.get("Steps", 0) > 0:
+    if dqn_metrics and (
+        dqn_metrics.get("Steps", 0) > 0
+        or dqn_metrics.get("AvgStep", 0) > 0
+    ):
+        _d_len = (_smooth_dqn_metrics["Length"]
+                  if _smooth_dqn_metrics
+                  else dqn_metrics.get('Length', dqn_metrics.get('AvgLength', 0)))
+        _d_sm  = (_smooth_dqn_metrics["Smooth"]
+                  if _smooth_dqn_metrics
+                  else dqn_metrics.get('Smooth', dqn_metrics.get('AvgSmooth', 0)))
         rows.append([
             "ADWPSO-DQN",
-            f"{dqn_metrics.get('Length', 0):.2f}",
-            f"{dqn_metrics.get('Smooth', 0):.3f}",
+            f"{_d_len:.2f}",
+            f"{_d_sm:.3f}",
             _norm_smooth(dqn_metrics),
-            str(dqn_metrics.get('Steps', 0)),
+            str(dqn_metrics.get("Steps", dqn_metrics.get("AvgStep", 0))),
         ])
+
     if rows:
-        n_rows = len(rows) + 1   # +1 for header
-        row_h  = 0.065
-        tbl_h  = n_rows * row_h
-        tbl = plt.table(
+        tbl = _ax_tbl.table(
             cellText=rows,
             colLabels=cols_hdr,
             cellLoc='center',
-            loc='bottom',
-            bbox=[0.05, -(0.06 + tbl_h), 0.90, tbl_h],
+            loc='center',
         )
         tbl.auto_set_font_size(False)
         tbl.set_fontsize(9.5)
+        tbl.auto_set_column_width(col=list(range(len(cols_hdr))))
+        tbl.scale(1, 1.5)
+
         for (r, c), cell in tbl.get_celld().items():
-            cell.set_edgecolor('0.72')
+            cell.set_edgecolor('#AAAAAA')
+            cell.set_linewidth(0.7)
             if r == 0:
-                cell.set_facecolor('#D6EAF8')
-                cell.set_text_props(fontweight='bold')
-            elif rows[r - 1][0] == "PSO":
-                cell.set_facecolor('#F4F6F7')
-            elif rows[r - 1][0] == "base DQN":
-                cell.set_facecolor('#EAF4FB')   # 浅蓝——与路径色一致
+                cell.set_facecolor('#2471A3')
+                cell.set_text_props(fontweight='bold', color='white')
             else:
-                cell.set_facecolor('#FDEDEC')   # 浅红——ADWPSO-DQN
+                algo = rows[r - 1][0]
+                if algo == "PSO":
+                    cell.set_facecolor('#F2F3F4')
+                elif algo == "base DQN":
+                    cell.set_facecolor('#D6EAF8')
+                else:
+                    cell.set_facecolor('#FDEDEC')
+                if c == 0:
+                    cell.get_text().set_ha('left')
 
     fig.suptitle(
         "ADW-PSO & ADWPSO-DQN Path Planning in 3D Cylindrical Environment",
-        fontsize=12, fontweight="bold", y=1.005,
+        fontsize=13, fontweight="bold", y=1.0,
     )
-    plt.tight_layout(rect=(0.02, 0.12, 0.98, 0.97))
+    # tight_layout is incompatible with 3D axes; use manual spacing instead
+    fig.subplots_adjust(left=0.04, right=0.98, top=0.92, bottom=0.10, wspace=0.18)
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"[Plot] 路径对比图已保存至 {save_path}")
     plt.show()
 
 

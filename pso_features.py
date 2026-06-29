@@ -151,7 +151,26 @@ def build_pso_features(
     if gn > 1e-6:
         goal_vec = goal_vec / gn
     out[4] = float(np.clip(np.dot(tangent, goal_vec), -1.0, 1.0))
-    toward_next = pts[next_v] - np.array([x, y, z], dtype=float)
+
+    # ── 前向 next_v 推进：防止"全局最近段"跳回已走过的线段导致特征向量反向
+    # 从 next_v 开始向后搜索，找第一个在 agent-to-goal 方向"前方"的 waypoint。
+    # 若所有 waypoint 都在后方（已超越终点），则使用最后一个 waypoint。
+    p_agent = np.array([x, y, z], dtype=float)
+    to_goal = goal_vec.copy()   # 已单位化
+    forward_v = next_v
+    for k in range(next_v, len(pts)):
+        to_wp = pts[k] - p_agent
+        wp_norm = float(np.linalg.norm(to_wp))
+        if wp_norm < 1e-6:
+            continue
+        # 该 waypoint 在目标方向上有正分量 → 认为是"前方"
+        if float(np.dot(to_wp / wp_norm, to_goal)) > -0.1:
+            forward_v = k
+            break
+    else:
+        forward_v = len(pts) - 1   # 全部在后方时指向终点
+
+    toward_next = pts[forward_v] - p_agent
     tn = float(np.linalg.norm(toward_next))
     if tn > 1e-6:
         toward_next = toward_next / tn

@@ -74,7 +74,7 @@ class Particle3D:
 class PSO3D:
     def __init__(self, env, num_particles=40, n_waypoints: Optional[int] = 60,
                  w=0.8, w_damping=0.995, c1=1.5, c2=1.5,
-                 collision_weight=1000.0, smooth_weight=5.0):
+                 collision_weight=1000.0, smooth_weight=2.0):
         self.env           = env
         self.num_particles = num_particles
         self.start  = np.array(env.start, dtype=float)

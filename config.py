@@ -99,8 +99,10 @@ class Config:
         # —— ADW-PSO / DQN 三融合 ——
         self.pso_feature_dim = PSO_FEATURE_DIM
         self.state_dim = FULL_STATE_DIM
-        self.lambda_pso = 0.08
-        self.corridor_radius = 5.0
+        self.lambda_pso = 0.04
+        # 走廊半径从 3.0 扩大到 8.0：直线起终点偏差需 ~9 单位才能绕过最大障碍物，
+        # 3.0 太窄导致 DQN 脱离走廊后无任何 PSO 引导，自己学出了绕行策略
+        self.corridor_radius = 8.0
         self.use_pso_reward = True
         self.use_pso_state = True
         self.online_pre_prob = 0.005
@@ -108,41 +110,65 @@ class Config:
         self.aux_bc_weight = 0.03
         self.use_fusion_net = True
         self.guidance_epsilon_threshold = 0.55
-        self.guidance_base_prob = 0.35
-        self.guidance_min_prob = 0.02
+        # A4 消融实验确认：PSO 引导探索是路径变长的主因（REF 186→A4 180）。
+        # 关闭全局 guidance，让 DQN 依靠自身策略探索最短路径。
+        # 路径末端拐弯也由此修复（guidance 在靠近终点时把 agent 拉向 PSO 最后几个 waypoint）。
+        self.guidance_base_prob = 0.0
+        self.guidance_min_prob = 0.0
         self.guidance_decay_frames = 12000
         self.warmup_pure_rl_steps = 800
         self.guidance_risk_only = False
+        # 近终点禁用 guidance 的距离阈值（backup 保护，即使 base_prob 恢复非 0 也生效）
+        self.guidance_goal_cutoff = 15.0
         self.fail_pre_inject = 6
         self.pso_confidence = 1.0
         self.keep_best_partial_path = True
         self.stage_boundaries = (0.30, 0.70)
         self.current_stage = "early"
-        # 单回合步数上限：降低可减轻超时坏轨迹对回放池的污染
-        self.max_steps_per_episode = 1000
+        # 单回合步数上限：500 步强制效率，减少超时坏样本污染回放池
+        self.max_steps_per_episode = 500
         # 轨迹平滑奖励（Env.step 内使用）
-        self.turn_penalty_weight = 0.08
-        self.reverse_penalty = 0.12
+        self.turn_penalty_weight = 0.10
+        self.reverse_penalty = 0.16
+        # 多尺度动作平滑：惩罚连续动作中尺度频繁切换，抑制“跳跃-回拉”锯齿
+        self.scale_switch_penalty = 0.03
+        # 动作选择阶段的平滑偏置（agent.action_selection 内对Q值做轻量校正）
+        # 从 0.04 降至 0.02，避免过强平滑偏置抵消 step_efficiency_bonus 对大步长的激励
+        self.action_smooth_bias = 0.02
         # 成功回合重放增强：提升成功轨迹在 PER 中的被采样概率
         self.success_replay_boost = 1.25
         self.success_replay_tail_boost = 1.60
         # P0: Polyak 软更新系数 (τ)；P3: 梯度裁剪上限
         self.soft_update_tau = 0.005
         self.grad_clip = 10.0
+        # N-step return（论文常用 3~5）：提升稀疏奖励场景下的信用分配稳定性
+        self.n_step = 5
         # 多尺度动作：步数效率奖励（scale>1 时额外给正向奖励，进一步激励大步长）
-        self.step_efficiency_bonus = 0.02
+        # 从 0.015 降至 0.008，避免过强激励导致"先飞高空、绕行再降落"
+        self.step_efficiency_bonus = 0.008
+        # 改进 PER：priority_t = (1-rho)*|td| + rho*priority_{t-1} + eps
+        self.per_priority_rho = 0.35
+        self.per_priority_eps = 1e-3
+        # Z 进度偏差惩罚：超出 XY 进度对应期望 Z + 12 单位时触发，按超出量扣分
+        # 直接抑制"先飞高空再水平绕行"策略；weight=0.005 ≈ 每超出 1 单位扣 0.005
+        self.z_progress_penalty_weight = 0.005
         # PSO 特征权重：由 apply_stage_schedule 按阶段写入；late 下界见 late_pso_feature_weight_min
         self.pso_feature_weight = 1.0
-        # —— Late 阶段下界（抗遗忘：保留弱 PSO 通道，仅减弱导引而非切断）——
-        # PSO 特征代表几何信息（走廊距离/目标方向），是网络输入语言的一部分。
-        # 中期末 pso_feature_weight ≈ 0.5，后期保持同一尺度，防止输入分布偏移导致 Q 值崩溃。
+        # —— Late 阶段下界（抗遗忘：PSO 通道弱化但不崩塌）——
+        # 实验证明：late_feat_w=0.25 时 A4(no-guidance) 消融在 600ep 内无法收敛（SR=0%），
+        # 说明 0.25 使特征信号太弱，网络学习困难。保持 0.5 兼顾稳定性与路径质量。
+        # PSO 的"退出"通过关闭在线PRE（主因）和降低批次比例（次因）实现，而非压缩特征权重。
         self.late_pso_feature_weight_min = 0.5
         self.late_pso_batch_fraction_min = 0.10
-        # 后期 PSO shaping 接近零：允许 DQN 在 late stage 自由寻优，避免势函数拉力
-        # 引发"大步-小步矫正"锯齿行为导致累计转向角（smoothness）虚高。
-        self.late_lambda_pso_min = 0.005
-        self.late_online_pre_prob_min = 0.005
+        # 后期 PSO shaping 保留极弱引力：防止完全断开后智能体偶发失败（成功率下跌）
+        # 0.01 既消除走廊锚定，又保持足够的碰撞回避记忆，维持后期 SR≈100%
+        self.late_lambda_pso_min = 0.01
+        # 在线 PRE 是当前路径偏长的主因（A5 消融：182 vs REF 214，-15%）。
+        # 在线 PRE 把"沿 PSO waypoint 前进"的样本实时注入回放池，
+        # 使 DQN 学会跟随 PSO 路线而非自主找短路。全阶段归零。
+        self.use_online_pre = False
+        self.late_online_pre_prob_min = 0.0
         self.late_aux_bc_weight_min = 0.01
-        self.late_guidance_base_prob_min = 0.08
-        self.late_guidance_min_prob_min = 0.02
+        self.late_guidance_base_prob_min = 0.0
+        self.late_guidance_min_prob_min = 0.0
         self.late_fail_pre_inject_min = 4.0

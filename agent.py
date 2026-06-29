@@ -66,7 +66,21 @@ class DQN:
         self.target_net.eval()
 
         self.optimizer = optim.Adam(self.policy_net.parameters(), lr=cfg.lr)
+
+        # 余弦退火调度：T_max 取训练总 episode 数，eta_min 取初始 lr 的 5%
+        # 前半段保持较高学习率快速收敛，后半段平滑降低防止过拟合
+        _T_max = int(getattr(cfg, "train_eps", 2000))
+        _lr_min = float(cfg.lr) * 0.05
+        self.lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=_T_max, eta_min=_lr_min
+        )
+
         self.memory = ReplayBuffer(cfg.memory_capacity)
+        if hasattr(self.memory, "set_priority_blend"):
+            self.memory.set_priority_blend(
+                rho=float(getattr(cfg, "per_priority_rho", 0.35)),
+                eps=float(getattr(cfg, "per_priority_eps", 1e-3)),
+            )
         self.frame_idx = 0
         self._ep_q_vals: list = []
 
@@ -109,6 +123,30 @@ class DQN:
         valid = [a for a in range(env.action_dim)
                  if not env.if_action_collides(x, y, z, a)]
         return valid if valid else list(range(env.action_dim))
+
+    def _apply_action_smooth_bias(self, env, q: torch.Tensor, valid_actions):
+        """
+        在动作打分上加入轻量平滑偏置，降低“方向突变 + 尺度突变”概率。
+        只在贪心/近贪心选择时生效，不影响 replay target 计算。
+        """
+        prev_a = getattr(env, "prev_action_idx", None)
+        if prev_a is None:
+            masked_q = torch.full_like(q, -1e9)
+            masked_q[valid_actions] = q[valid_actions]
+            return masked_q
+
+        dir_w = float(getattr(self.cfg, "action_smooth_bias", 0.0))
+        scale_w = float(getattr(self.cfg, "scale_switch_penalty", 0.0))
+        masked_q = torch.full_like(q, -1e9)
+        for a in valid_actions:
+            cos_turn = float(env.compute_angel(int(prev_a), int(a)))
+            dir_pen = 0.5 * (1.0 - cos_turn)  # [0,1]，越反向惩罚越大
+            prev_scale = int(env.action_scales[int(prev_a)])
+            cur_scale = int(env.action_scales[int(a)])
+            scale_pen = float(abs(cur_scale - prev_scale))
+            bias = dir_w * dir_pen + scale_w * scale_pen
+            masked_q[a] = q[a] - bias
+        return masked_q
 
     @staticmethod
     def _legal_action_mask_batch_numpy(env, xyz_np):
@@ -179,8 +217,7 @@ class DQN:
             q_value, _ = self.policy_net(st)
             q = q_value.squeeze(0)
             valid = self._valid_actions(env, state_linear)
-            masked_q = torch.full_like(q, -1e9)
-            masked_q[valid] = q[valid]
+            masked_q = self._apply_action_smooth_bias(env, q, valid)
             return int(torch.argmax(masked_q).item())
 
     def action_selection(self, state_linear, env, use_pso_guidance=False):
@@ -205,8 +242,7 @@ class DQN:
                 )
                 q_value, _ = self.policy_net(state_linear_tensor)
                 q = q_value.squeeze(0)
-                masked_q = torch.full_like(q, -1e9)
-                masked_q[valid_actions] = q[valid_actions]
+                masked_q = self._apply_action_smooth_bias(env, q, valid_actions)
                 a_dqn = int(torch.argmax(masked_q).item())
                 action = a_dqn
                 self.last_action_meta = {
@@ -351,7 +387,7 @@ class DQN:
         with torch.no_grad():
             td_abs = td_errors.abs().detach().cpu().numpy()
             if batch_indices is not None and hasattr(self.memory, "update_priorities"):
-                self.memory.update_priorities(batch_indices, td_abs + 1e-3)
+                self.memory.update_priorities(batch_indices, td_abs)
 
         # P3: 梯度裁剪 + 反向传播
         self.optimizer.zero_grad()
@@ -367,3 +403,8 @@ class DQN:
         v = float(np.mean(self._ep_q_vals))
         self._ep_q_vals.clear()
         return v
+
+    def step_lr_scheduler(self):
+        """每个 episode 末调用一次，推进余弦退火学习率。"""
+        if hasattr(self, "lr_scheduler"):
+            self.lr_scheduler.step()
