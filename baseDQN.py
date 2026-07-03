@@ -233,7 +233,7 @@ def vanilla_config_from(template: Config) -> Config:
 
 
 def _raw_state(raw) -> List[float]:
-    return [float(raw[0]), float(raw[1]), float(raw[2])]
+    return [float(v) for v in raw]
 
 
 def train_base_dqn(cfg: Config, env: Env, agent: BaseDQN) -> dict:

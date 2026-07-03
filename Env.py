@@ -107,6 +107,7 @@ class Env:
         self.y_min, self.y_max = 0, 100
         self.z_min, self.z_max = 0, 100
 
+        # 起终点：原始论文标准布局（左下低角 → 右上高角）
         self.start = (10, 10, 0)
         self.goal  = (88, 90, 90)
 
@@ -242,7 +243,22 @@ class Env:
                 rng=self._obs_rng,
             )
 
-        return [self.x, self.y, self.z]
+        return self._get_state()
+
+    def _get_state(self):
+        """
+        6维状态：[x, y, z, target_x-x, target_y-y, target_z-z]
+        前 3 维是当前位置（原始坐标，0-100），后 3 维是到目标的有符号方向差（-100~100）。
+        保持原始尺度，_valid_actions / _legal_action_mask_batch_numpy 的几何检测无需修改。
+        """
+        return [
+            float(self.x),
+            float(self.y),
+            float(self.z),
+            float(self.target_x - self.x),
+            float(self.target_y - self.y),
+            float(self.target_z - self.z),
+        ]
 
     def step(self, action: int):
         x0, y0, z0 = self.x, self.y, self.z
@@ -261,7 +277,7 @@ class Env:
                 # 在第 k 步碰撞：停在碰撞点，结束回合
                 self.x, self.y, self.z = xi, yi, zi
                 self.last_step_collision = True
-                return [self.x, self.y, self.z], self.collision_penalty, True
+                return self._get_state(), self.collision_penalty, True
 
         # 移动到终点
         dx, dy, dz = self.towards[action]
@@ -339,4 +355,4 @@ class Env:
         if done:
             reward += self.goal_reward
         self.prev_action_idx = int(action)
-        return [self.x, self.y, self.z], reward, done
+        return self._get_state(), reward, done

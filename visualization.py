@@ -233,7 +233,6 @@ def _draw_paths_on_ax(ax, env, pso_path, dqn_smooth, baseline_smooth,
         px, py, pz = pso_path[:, 0], pso_path[:, 1], pso_path[:, 2]
         ax.plot(px, py, pz, color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
                 label="PSO", zorder=5)
-        ax.scatter(px, py, pz, color=_COL_PSO, s=16, zorder=6, alpha=0.65)
 
     if baseline_smooth is not None and len(baseline_smooth) > 0:
         bx, by, bz = baseline_smooth[:, 0], baseline_smooth[:, 1], baseline_smooth[:, 2]
@@ -360,8 +359,6 @@ def plot_compare_3d(env, pso_path: np.ndarray, pso_metrics: dict,
         ax_top.plot(pso_path[:, 0], pso_path[:, 1],
                     color=_COL_PSO, lw=2.2, ls='-', alpha=0.92,
                     label="PSO", zorder=5)
-        ax_top.scatter(pso_path[:, 0], pso_path[:, 1],
-                       color=_COL_PSO, s=16, zorder=6, alpha=0.65)
 
     if _bsp is not None and len(_bsp) > 0:
         ax_top.plot(_bsp[:, 0], _bsp[:, 1],

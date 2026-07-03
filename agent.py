@@ -42,10 +42,14 @@ class DQN:
         self.cfg = cfg
 
         pso_fd = int(getattr(cfg, "pso_feature_dim", 0))
-        use_fusion = bool(getattr(cfg, "use_fusion_net", False)) and pso_fd > 0
+        # [Rec 3] 单通道模式：use_pso_state=False 时不使用融合网络，改用纯 Dueling
+        use_pso_state = bool(getattr(cfg, "use_pso_state", True))
+        use_fusion = (bool(getattr(cfg, "use_fusion_net", False))
+                      and pso_fd > 0
+                      and use_pso_state)
 
-        # P5: 优先使用 DuelingWithFusion；无 PSO 融合时退回 Dueling；
-        #     兼容旧版 use_fusion_net=False 时用 MLP。
+        # use_pso_state=True  → DuelingWithFusion(state_dim=11)：PSO 特征条件残差修正
+        # use_pso_state=False → Dueling(state_dim=3)：纯 xyz 输入，零 PSO 依赖
         if use_fusion:
             self.policy_net = DuelingWithFusion(
                 state_dim, action_dim, cfg.hidden_dim, pso_feat_dim=pso_fd
@@ -54,10 +58,10 @@ class DQN:
                 state_dim, action_dim, cfg.hidden_dim, pso_feat_dim=pso_fd
             ).to(self.device)
         else:
-            self.policy_net = MLP(state_dim, action_dim, hidden_dim=cfg.hidden_dim).to(
+            self.policy_net = Dueling(state_dim, action_dim, hidden_dim=cfg.hidden_dim).to(
                 self.device
             )
-            self.target_net = MLP(state_dim, action_dim, hidden_dim=cfg.hidden_dim).to(
+            self.target_net = Dueling(state_dim, action_dim, hidden_dim=cfg.hidden_dim).to(
                 self.device
             )
 
@@ -67,10 +71,10 @@ class DQN:
 
         self.optimizer = optim.Adam(self.policy_net.parameters(), lr=cfg.lr)
 
-        # 余弦退火调度：T_max 取训练总 episode 数，eta_min 取初始 lr 的 5%
-        # 前半段保持较高学习率快速收敛，后半段平滑降低防止过拟合
+        # 余弦退火调度：T_max 取训练总 episode 数，eta_min 下界由 lr_min_factor 控制
+        # lr_min_factor=0.20 → eta_min=6e-5，保留 late 阶段更新能力，防止负 TD 误差缓降 Q 值
         _T_max = int(getattr(cfg, "train_eps", 2000))
-        _lr_min = float(cfg.lr) * 0.05
+        _lr_min = float(cfg.lr) * float(getattr(cfg, "lr_min_factor", 0.05))
         self.lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=_T_max, eta_min=_lr_min
         )
@@ -114,14 +118,38 @@ class DQN:
     #合法动作工具，返回从当前状态出发所有不碰撞的动作索引。
     def _valid_actions(self, env, state_linear):
         """
-        返回从当前状态出发所有不碰撞的动作索引。
-        多尺度动作（scale>1）需检查路径上所有中间整数点。
+        返回从当前状态出发所有不碰撞且不会飞越目标的动作索引。
+
+        近目标限速（防止"飞越再折返"）：
+        - scale-5 对角线最大步长 ≈ 8.66 → dist < 9.0 时禁用 scale-5
+        - scale-3 对角线最大步长 ≈ 5.20 → dist < 5.2 时禁用 scale-3，只用 scale-1
+        目标检测为精确整数匹配，大步长在近距离极易飞越，造成可视化中的折返圆圈。
         """
         x = float(state_linear[0])
         y = float(state_linear[1])
         z = float(state_linear[2])
         valid = [a for a in range(env.action_dim)
                  if not env.if_action_collides(x, y, z, a)]
+
+        # 近目标限速：根据剩余距离限制可用动作的最大步长尺度
+        # 阈值 5.0/8.0：比旧 8.0/14.0 更宽松，避免离目标尚远时就过早限制大步长
+        # 精确落点只在 5 单位内需要；scale-3 禁用阈值降到 8（对角线 scale-3 最大步长≈5.2）
+        if hasattr(env, "target_x") and hasattr(env, "action_scales"):
+            _dist_goal = math.sqrt(
+                (x - float(env.target_x)) ** 2 +
+                (y - float(env.target_y)) ** 2 +
+                (z - float(env.target_z)) ** 2
+            )
+            if _dist_goal < 5.0:
+                _scale_cap = 1   # 5 单位内只用 scale-1 精准落点
+            elif _dist_goal < 8.0:
+                _scale_cap = 3   # 8 单位内禁用 scale-5
+            else:
+                _scale_cap = 99  # 全部可用
+            _restricted = [a for a in valid if env.action_scales[a] <= _scale_cap]
+            if _restricted:
+                valid = _restricted
+
         return valid if valid else list(range(env.action_dim))
 
     def _apply_action_smooth_bias(self, env, q: torch.Tensor, valid_actions):
@@ -220,9 +248,17 @@ class DQN:
             masked_q = self._apply_action_smooth_bias(env, q, valid)
             return int(torch.argmax(masked_q).item())
 
-    def action_selection(self, state_linear, env, use_pso_guidance=False):
+    def action_selection(self, state_linear, env, use_pso_guidance=False,
+                         use_pso_exploration=False):
         """
         ε-greedy + 合法动作 mask + PSO 决策融合（可选）。
+
+        ACOG-DQN 核心架构：PSO/ACO 引导作用于两个分支
+          - Greedy 分支（1-ε）：PSO 与 Q-value 比较，选更优者（原有逻辑）
+          - 探索分支（ε）：用 PSO 引导替换纯随机（本次新增）
+            * use_pso_exploration=True 时，以 guidance_base_prob 概率选 PSO 动作
+            * 保留 goal_cutoff 保护，终点附近恢复随机探索（避免末端盘旋）
+
         state_linear: 增广状态向量（前 3 维为 xyz）。
         """
         self.frame_idx += 1
@@ -298,6 +334,29 @@ class DQN:
                 else:
                     action = a_dqn
 
+        # ── ACOG-DQN 核心：PSO 引导探索分支（exploration branch） ────────────
+        # 当前步骤仍处于 epsilon 随机探索时（not greedy），以 guidance_base_prob
+        # 概率用 PSO 引导动作代替纯随机——对应 ACOG-DQN "ACO guides ε-branch" 设计。
+        # 结果：训练前期 agent 几乎不再盲目乱走，快速积累到达目标的正向经验。
+        if self.last_action_meta.get("used_epsilon_random", False) and use_pso_exploration:
+            g_base = float(getattr(self.cfg, "guidance_base_prob", 0.0))
+            if g_base > 0.0 and random.random() < g_base:
+                _pso_path = getattr(env, "pso_path", None)
+                _xyz = [float(state_linear[0]), float(state_linear[1]),
+                        float(state_linear[2])]
+                try:
+                    _a_pso = int(compute_label_from_path(env, _pso_path, _xyz))
+                    if _a_pso in valid_actions:
+                        action = _a_pso
+                        self.last_action_meta.update({
+                            "used_epsilon_random": False,
+                            "guidance_considered": True,
+                            "guidance_applied": True,
+                            "selected_by": "pso_explore",
+                        })
+                except (ValueError, TypeError, IndexError, ArithmeticError):
+                    pass  # 保持随机动作
+
         return action
 
     # ------------------------------------------------------------------ #
@@ -311,7 +370,16 @@ class DQN:
         if len(self.memory) < self.batch_size:
             return
         frac = float(getattr(self.cfg, "pso_batch_fraction", 0.0))
-        if frac > 0.0 and hasattr(self.memory, "sample_mixed"):
+        # [Rec 1] 经验筛选：early/middle 阶段只采 top-percentile TD error 样本（ACOG-DQN §2.3.3）
+        # apply_stage_schedule 在 late 阶段自动将 td_filter_percentile 置为 1.0（不筛选）
+        filter_p = float(getattr(self.cfg, "td_filter_percentile", 1.0))
+        use_filter = filter_p < 1.0 and hasattr(self.memory, "sample_filtered")
+        if use_filter:
+            batch_data = self.memory.sample_filtered(self.batch_size,
+                                                      pso_fraction=frac,
+                                                      beta=is_beta,
+                                                      filter_percentile=filter_p)
+        elif frac > 0.0 and hasattr(self.memory, "sample_mixed"):
             batch_data = self.memory.sample_mixed(self.batch_size,
                                                    pso_fraction=frac,
                                                    beta=is_beta)

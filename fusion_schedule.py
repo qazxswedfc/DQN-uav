@@ -90,7 +90,7 @@ def augment_state(
         weight = float(getattr(cfg, "pso_feature_weight", 1.0))
         feat = feat.astype(np.float32) * weight
         return np.concatenate([np.array([x, y, z], dtype=np.float32), feat])
-    return np.array([x, y, z], dtype=np.float32)
+    return np.array(raw_state, dtype=np.float32)
 
 
 def clone_env_like(template: Env) -> Env:
@@ -117,7 +117,7 @@ def push_online_pre_chain(
     shadow.x, shadow.y, shadow.z = start_xyz
     added = 0
     for _ in range(max(1, int(n_steps))):
-        aug_s = augment_state(shadow, pso_path, [shadow.x, shadow.y, shadow.z], cfg)
+        aug_s = augment_state(shadow, pso_path, shadow._get_state(), cfg)
         try:
             a = compute_label_from_path(shadow, pso_path, [shadow.x, shadow.y, shadow.z])
         except (ValueError, TypeError, IndexError, ArithmeticError):
@@ -194,17 +194,24 @@ def _sigmoid_lerp(v_start: float, v_end: float, progress: float, center: float, 
 
 def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
     """
-    三阶段调度（渐进插值版）：
-    用两个 sigmoid 软过渡替代原先的硬切换，消除分布激变。
-    Early [0, b1]: PSO 引导探索 + 强示范注入
-    Middle [b1, b2]: 逐步降低导引，保留 PSO 特征/示范以学习半自主策略
-    Late [b2, 1.0]: DQN 主导 + guidance_risk_only 局部纠偏；
-      保留 PSO 特征与少量示范样本（非"完全切断 PSO"），避免观测分布突变与灾难性遗忘。
+    三阶段调度（ACOG-DQN 单通道重构版）：
+
+    单通道设计原则（参考 ACOG-DQN §2.3）：
+      PSO 仅通过动作选择引导（guidance）影响 DQN，其余通道（state features、
+      reward shaping、BC loss、replay sample injection）均已关闭。
+      当 guidance 在 guidance_stage_boundary（默认 0.60）处完全退出后，
+      DQN 已完全通过自身 Q 值学习到最优策略，退出代价为零。
+
+    三阶段用途：
+      Early  [0, b1=0.30] : PSO 引导动作选择 + 初始示范样本热身
+      Middle [b1, g_b2]   : guidance 逐步衰减，DQN 接管比例上升
+      Late   [g_b2, 1.0]  : guidance=0（ACOG-DQN 硬截断），完全 DQN 决策
     """
     progress = float(i_episode + 1) / max(float(cfg.train_eps), 1.0)
     b1, b2 = getattr(cfg, "stage_boundaries", (0.30, 0.70))
+    # [Rec 2] guidance 专用截断边界（0.60 对应 ACOG-DQN 的"前 60% 三路策略"）
+    g_b2 = float(getattr(cfg, "guidance_stage_boundary", 0.60))
 
-    # 当前所属阶段（只影响标签显示，参数已连续）
     if progress < b1:
         stage = "early"
     elif progress < b2:
@@ -217,60 +224,79 @@ def apply_stage_schedule(cfg: Config, env: Env, i_episode: int) -> str:
         mid_val = _sigmoid_lerp(v_e, v_m, progress, center=b1)
         return _sigmoid_lerp(mid_val, v_l, progress, center=b2)
 
-    # Late 阶段终点取自 Config 下界，避免"观测/奖励/回放"同时断崖式切换
-    late_lambda = float(getattr(cfg, "late_lambda_pso_min", 0.03))
-    late_online_pre = float(getattr(cfg, "late_online_pre_prob_min", 0.005))
-    late_batch = float(getattr(cfg, "late_pso_batch_fraction_min", 0.10))
-    late_aux_bc = float(getattr(cfg, "late_aux_bc_weight_min", 0.01))
-    late_guide_base = float(getattr(cfg, "late_guidance_base_prob_min", 0.0))
-    late_guide_min = float(getattr(cfg, "late_guidance_min_prob_min", 0.0))
+    # ── 阶段参数 Late 下界 ───────────────────────────────────────────────
+    late_lambda   = float(getattr(cfg, "late_lambda_pso_min", 0.0))
+    late_online_pre = float(getattr(cfg, "late_online_pre_prob_min", 0.0))
+    late_batch    = float(getattr(cfg, "late_pso_batch_fraction_min", 0.0))
+    late_aux_bc   = float(getattr(cfg, "late_aux_bc_weight_min", 0.0))
     late_fail_pre = float(getattr(cfg, "late_fail_pre_inject_min", 4.0))
-    late_feat_w = float(getattr(cfg, "late_pso_feature_weight_min", 0.05))
+    late_feat_w   = float(getattr(cfg, "late_pso_feature_weight_min", 1.0))
 
-    cfg.lambda_pso = blend(0.04, 0.02, late_lambda)
-    cfg.online_pre_prob = blend(0.030, 0.010, late_online_pre)
-    cfg.pso_batch_fraction = blend(0.35, 0.20, late_batch)
-    cfg.aux_bc_weight = blend(0.08, 0.03, late_aux_bc)
-    cfg.guidance_epsilon_threshold = blend(0.05, 0.20, 0.35)
-    cfg.guidance_base_prob = blend(0.75, 0.35, late_guide_base)
-    cfg.guidance_min_prob = blend(0.25, 0.08, late_guide_min)
-    cfg.guidance_risk_only = stage == "late"
-    cfg.fail_pre_inject = max(1, round(blend(8.0, 4.0, late_fail_pre)))
-    cfg.turn_penalty_weight = blend(0.05, 0.08, 0.12)
-    cfg.reverse_penalty = blend(0.08, 0.12, 0.18)
-    cfg.scale_switch_penalty = blend(0.02, 0.03, 0.05)
-    cfg.pso_feature_weight = blend(1.0, 0.5, late_feat_w)
+    # ── 连续调度（奖励/BC/示范比例）───────────────────────────────────────
+    cfg.lambda_pso          = blend(0.04, 0.02, late_lambda)
+    cfg.online_pre_prob     = blend(0.030, 0.010, late_online_pre)
+    cfg.pso_batch_fraction  = blend(0.10, 0.07, late_batch)   # 初始值已降低
+    cfg.aux_bc_weight       = blend(0.08, 0.03, late_aux_bc)
+    cfg.fail_pre_inject     = max(1, round(blend(8.0, 4.0, late_fail_pre)))
+    if bool(getattr(cfg, "use_dynamic_reward_schedule", False)):
+        cfg.turn_penalty_weight = blend(0.05, 0.08, 0.12)
+        cfg.reverse_penalty = blend(0.08, 0.12, 0.18)
+        cfg.scale_switch_penalty = blend(0.02, 0.03, 0.05)
+    cfg.pso_feature_weight  = blend(1.0, 0.5, late_feat_w)
 
-    # Ablation switches must be applied after the stage interpolation; otherwise
-    # the schedule silently re-enables the module being tested.
+    # ── [Rec 2] Guidance 线性衰减 + 硬截断（精确对应 ACOG-DQN p 衰减曲线）───
+    # ACOG-DQN：p 从 1.0 线性降至 0 （前 60%），之后 p=0 完全 DQN。
+    # 此处：guidance_base_prob / min_prob 在 [0, g_b2] 内线性降至 0，g_b2 后强制归零。
+    if progress >= g_b2:
+        cfg.guidance_base_prob = 0.0
+        cfg.guidance_min_prob  = 0.0
+        cfg.guidance_risk_only = False   # 已无引导，risk_only 无意义
+    else:
+        decay_ratio = 1.0 - progress / g_b2   # 1.0 (开始) → 0.0 (g_b2)
+        guide_base_start = float(getattr(cfg, "guidance_init_base_prob", 0.30))
+        guide_min_start = float(getattr(cfg, "guidance_init_min_prob", 0.10))
+        cfg.guidance_base_prob = guide_base_start * decay_ratio
+        cfg.guidance_min_prob  = guide_min_start * decay_ratio
+        cfg.guidance_risk_only = False
+
+    # 阈值从 0.40 起始：guidance 仅在 epsilon > 0.40 时启用，约 ep 0-40 生效。
+    # 阈值过低(0.05)会让 guidance 持续到 ep 250，DQN 过度依赖 PSO waypoint 路线
+    # 导致终点附近出现盘旋路径（Q 值学到"跟 PSO 走"而非独立接近目标）。
+    # 现在探索分支已由 use_pso_exploration 独立控制（episode-based, ep 0-800）
+    # greedy 分支只需较低阈值（0.25）以便在 agent 尚未稳定时做 PSO 比较
+    cfg.guidance_epsilon_threshold = blend(0.25, 0.20, 0.15)
+
+    # ── [Rec 1] 经验筛选百分位：early/middle 用 top-50%，late 全量 ────────
+    # 对应 ACOG-DQN §2.3.3："后期不再筛选，调用全部经验池"
+    if stage == "late":
+        cfg.td_filter_percentile = 1.0
+    else:
+        cfg.td_filter_percentile = float(getattr(cfg, "td_filter_percentile", 0.5))
+
+    # ── Ablation 开关（消融实验用，优先级高于调度输出）────────────────────
     if bool(getattr(cfg, "ablate_no_pso_reward", False)) or not bool(getattr(cfg, "use_pso_reward", True)):
         cfg.lambda_pso = 0.0
     if bool(getattr(cfg, "ablate_no_online_pre", False)):
         cfg.online_pre_prob = 0.0
     if bool(getattr(cfg, "ablate_no_pso_replay", False)):
         cfg.pso_batch_fraction = 0.0
-    if bool(getattr(cfg, "ablate_no_aux_bc", False)):
+    if bool(getattr(cfg, "ablate_no_aux_bc", False)) or not bool(getattr(cfg, "use_aux_bc", True)):
         cfg.aux_bc_weight = 0.0
     if bool(getattr(cfg, "ablate_no_guidance", False)):
         cfg.guidance_base_prob = 0.0
-        cfg.guidance_min_prob = 0.0
+        cfg.guidance_min_prob  = 0.0
 
-    # 在线 PRE 全局开关：use_online_pre=False 时无论阶段调度输出什么概率，均归零
+    # 在线 PRE 全局开关
     if not bool(getattr(cfg, "use_online_pre", True)):
         cfg.online_pre_prob = 0.0
 
-    # PSO 批次比例：early/middle 起始值从 0.35/0.20 降至 0.15/0.10
-    # 减少回放池中 PSO 示范样本的比重，降低 DQN 对 PSO 路线的偏置
-    if not bool(getattr(cfg, "ablate_no_pso_replay", False)):
-        cfg.pso_batch_fraction = blend(0.15, 0.10, late_batch)
-
-    env.lambda_pso = float(cfg.lambda_pso)
-    env.use_pso_reward = bool(getattr(cfg, "use_pso_reward", True))
-    env.turn_penalty_weight = float(cfg.turn_penalty_weight)
-    env.reverse_penalty = float(cfg.reverse_penalty)
+    env.lambda_pso           = float(cfg.lambda_pso)
+    env.use_pso_reward       = bool(getattr(cfg, "use_pso_reward", True))
+    env.turn_penalty_weight  = float(cfg.turn_penalty_weight)
+    env.reverse_penalty      = float(cfg.reverse_penalty)
     env.scale_switch_penalty = float(cfg.scale_switch_penalty)
-    env._rl_gamma = float(getattr(cfg, "gamma", 0.9))
-    cfg.current_stage = stage
+    env._rl_gamma            = float(getattr(cfg, "gamma", 0.9))
+    cfg.current_stage        = stage
     return stage
 
 

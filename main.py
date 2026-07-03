@@ -84,6 +84,22 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
     guidance_applied = 0
     prev_stage = None
     n_step = max(1, int(getattr(cfg, "n_step", 1)))
+    best_model_window = max(20, int(getattr(cfg, "best_model_window", 100)))
+    best_model_min_episodes = max(1, int(getattr(cfg, "best_model_min_episodes", 300)))
+    enable_early_stop = bool(getattr(cfg, "enable_early_stop", True))
+    early_stop_min_episodes = max(
+        best_model_min_episodes, int(getattr(cfg, "early_stop_min_episodes", 900))
+    )
+    early_stop_patience = max(50, int(getattr(cfg, "early_stop_patience", 450)))
+    best_score = -float("inf")
+    best_score_episode = -1
+    best_ckpt = None
+    no_improve_count = 0
+    trained_episodes = 0
+
+    def _clone_state_dict(m):
+        # 保留在原设备上克隆，避免 MPS/CUDA → CPU 时 load_state_dict 触发 device mismatch
+        return {k: v.detach().clone() for k, v in m.state_dict().items()}
 
     sync_env_pso(env, pso_path, cfg)
 
@@ -101,11 +117,20 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         if pso_path is not None
         else 5.0
     )
+    # DQN 几何路径长度最优记录（欧氏距离，与 PSO 路径长度同口径比较）
+    best_ep_length = float("inf")
 
     for i_episode in range(cfg.train_eps):
         # IS beta 从 0.4 线性退火到 1.0（随训练进度修正 PER 偏差）
         _is_beta = 0.4 + 0.6 * float(i_episode) / max(float(cfg.train_eps) - 1, 1)
         stage = apply_stage_schedule(cfg, env, i_episode)
+
+        # 当 DQN 几何路径长度已超越 PSO 时关闭 guidance（按欧氏长度比较，避免步长尺度混淆）
+        # 原逻辑比较 step 数会在第一次成功时误触发（DQN scale-5 步数远少于 PSO scale-1 步数）
+        if best_ep_length < pso_ref_length and cfg.guidance_base_prob > 0.0:
+            cfg.guidance_base_prob = 0.0
+            cfg.guidance_min_prob  = 0.0
+
         if stage != prev_stage:
             print(
                 "[Stage] {} @episode {}: lambda_pso={:.3f}, online_pre_prob={:.3f}, "
@@ -170,8 +195,21 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
             visit.append([env.x, env.y])
 
             use_guide = guidance_on(agent, cfg, env)
+            # ACOG-DQN 核心：探索分支 PSO 引导（与 greedy 分支引导用不同条件控制）
+            # guidance_base_prob 由 apply_stage_schedule 按 episode 数衰减（不受帧数影响）
+            # 因此在大量 timeout episode 快速消耗帧数时，探索引导仍可有效覆盖 ep 0-800
+            _d_goal = math.sqrt(
+                (env.x - env.target_x) ** 2
+                + (env.y - env.target_y) ** 2
+                + (env.z - env.target_z) ** 2
+            )
+            _use_pso_explore = (
+                float(getattr(cfg, "guidance_base_prob", 0.0)) > 0.0
+                and _d_goal > float(getattr(cfg, "guidance_goal_cutoff", 15.0))
+            )
             action = agent.action_selection(
-                state.tolist(), env, use_pso_guidance=use_guide
+                state.tolist(), env, use_pso_guidance=use_guide,
+                use_pso_exploration=_use_pso_explore
             )
             meta = getattr(agent, "last_action_meta", {})
             if bool(meta.get("guidance_considered", False)):
@@ -248,6 +286,9 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
                 env.best_y = env.y_g.copy()
                 env.best_z = env.z_g.copy()
                 best_goal_dist = 0.0
+            # 同步更新几何路径长度最优记录（用于 guidance 关闭判断，与 PSO 同口径）
+            if ep_continuous and float(ep_length) < best_ep_length:
+                best_ep_length = float(ep_length)
             if episode_indices and hasattr(agent.memory, "update_priorities"):
                 n = len(episode_indices)
                 tail_scale = float(getattr(cfg, "success_replay_tail_boost", 1.60))
@@ -284,8 +325,11 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
                     n_steps=int(getattr(cfg, "fail_pre_inject", 6)),
                 )
 
-        # P0: 每个 episode 末执行软目标更新 + 学习率余弦退火
-        agent.soft_update_target()
+        # P0: 每个 episode 末执行目标网络更新 + 学习率余弦退火
+        # 硬更新（每 target_update 步完全复制）：与 ACOG-DQN/PSO-DQN 论文一致，
+        # 比软更新（每步微量更新）更稳定，两次更新间 target 保持固定不随 policy 漂移
+        if (i_episode + 1) % cfg.target_update == 0:
+            agent.target_net.load_state_dict(agent.policy_net.state_dict())
         agent.step_lr_scheduler()
 
         if (i_episode + 1) % 50 == 0 or i_episode == 0:
@@ -316,12 +360,61 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
             path_length_log.append(None)
             smooth_log.append(None)
 
+        trained_episodes = i_episode + 1
+        if trained_episodes >= best_model_min_episodes and len(success_log) >= best_model_window:
+            win_success = float(np.mean(success_log[-best_model_window:]))
+            win_collision = float(np.mean(collision_log[-best_model_window:]))
+            win_success_steps = [
+                float(s)
+                for s, ok in zip(step_log[-best_model_window:], success_log[-best_model_window:])
+                if int(ok) == 1
+            ]
+            win_step = (
+                float(np.mean(win_success_steps))
+                if win_success_steps
+                else float(getattr(cfg, "max_steps_per_episode", 500))
+            )
+            # score 越大越好：优先成功率，其次碰撞率和成功步数效率
+            score = 100.0 * win_success - 20.0 * win_collision - 0.05 * win_step
+            if score > best_score + 1e-6:
+                best_score = score
+                best_score_episode = i_episode
+                best_ckpt = {
+                    "policy": _clone_state_dict(agent.policy_net),
+                    "target": _clone_state_dict(agent.target_net),
+                }
+                no_improve_count = 0
+            else:
+                no_improve_count += 1
+
+            if (
+                enable_early_stop
+                and trained_episodes >= early_stop_min_episodes
+                and no_improve_count >= early_stop_patience
+            ):
+                print(
+                    f"[EarlyStop] episode={trained_episodes}, "
+                    f"best_window_score={best_score:.3f} @episode {best_score_episode + 1}, "
+                    f"patience={early_stop_patience}"
+                )
+                break
+
     print("Complete training！")
+    if best_ckpt is not None:
+        try:
+            agent.policy_net.load_state_dict(best_ckpt["policy"])
+            agent.target_net.load_state_dict(best_ckpt["target"])
+            print(
+                f"[Checkpoint] restored best model from episode {best_score_episode + 1} "
+                f"(window={best_model_window}, score={best_score:.3f})"
+            )
+        except Exception as _ckpt_err:
+            print(f"[Checkpoint] restore failed (model kept as-is): {_ckpt_err}")
     print(
         f"Best episode: {best_episode}, Best iterations: {BestIters}, Best goal distance: {best_goal_dist:.3f}"
     )
-    print(f"[Train] collision episodes: {collision_eps}/{cfg.train_eps}")
-    print(f"[Train] timeout episodes: {timeout_eps}/{cfg.train_eps}")
+    print(f"[Train] collision episodes: {collision_eps}/{trained_episodes}")
+    print(f"[Train] timeout episodes: {timeout_eps}/{trained_episodes}")
     print(f"[Fusion] Online PRE transitions (approx): {online_pre_total}")
     np.save("T.npy", visit)
     return {
@@ -334,6 +427,8 @@ def train(cfg, env, agent, pso_path: np.ndarray = None):
         "step_log": step_log,
         "pso_ref_length": pso_ref_length,
         "pso_ref_smooth": pso_ref_smooth,
+        "trained_episodes": trained_episodes,
+        "best_score_episode": best_score_episode + 1 if best_score_episode >= 0 else None,
     }
 
 
@@ -511,17 +606,18 @@ if __name__ == "__main__":
     }
 
     # 2) 教科书 Vanilla DQN 基线（无 PSO 融合）
-    # 环境变量 ADWPSO_SKIP_BASEDQN=1 可跳过训练并尝试从缓存加载上次结果
+    # ADWPSO_RUN_BASE_DQN=0 可完全跳过基线阶段（不训练、不评估）
+    # ADWPSO_SKIP_BASEDQN=1 则在启用基线阶段时优先尝试读取缓存
     import json as _json
     _BASE_CACHE = os.path.join(os.path.dirname(__file__), "basedqn_cache.json")
     _SKIP_BASE  = os.environ.get("ADWPSO_SKIP_BASEDQN", "0").strip() == "1"
-    RUN_BASE_DQN = True
+    RUN_BASE_DQN = bool(getattr(cfg, "run_base_dqn", True))
 
     base_path_arr = None
     base_metrics = {"Length": 0.0, "Smooth": 0.0, "Steps": 0, "Collision": 0}
 
     _cache_loaded = False
-    if _SKIP_BASE and os.path.isfile(_BASE_CACHE):
+    if RUN_BASE_DQN and _SKIP_BASE and os.path.isfile(_BASE_CACHE):
         try:
             _cached = _json.loads(open(_BASE_CACHE).read())
             base_metrics  = _cached.get("metrics", base_metrics)
@@ -536,7 +632,7 @@ if __name__ == "__main__":
         except Exception as _ce:
             print(f"[BaseDQN] 缓存读取失败（将重新训练）: {_ce}")
 
-    if not _cache_loaded:
+    if RUN_BASE_DQN and (not _cache_loaded):
         try:
             print(f"\n{'=' * 6}训练 Vanilla DQN 基线（baseDQN.py）{'=' * 6}")
             base_cfg = vanilla_config_from(cfg)
@@ -546,7 +642,7 @@ if __name__ == "__main__":
                 f"epsilon_decay={base_cfg.epsilon_decay:.0f}"
             )
             base_env = Env()
-            base_agent = BaseDQN(3, base_env.action_dim, base_cfg)
+            base_agent = BaseDQN(cfg.state_dim, base_env.action_dim, base_cfg)
             train_base_dqn(base_cfg, base_env, base_agent)
 
             _EVAL_N = 300
@@ -579,6 +675,8 @@ if __name__ == "__main__":
                 print("[BaseDQN] no valid greedy rollout path for visualization.")
         except Exception as e:
             print(f"[WARN] Base DQN stage failed: {e}")
+    elif not RUN_BASE_DQN:
+        print("[BaseDQN] 已关闭（ADWPSO_RUN_BASE_DQN=0），跳过基线训练与评估。")
 
     # 3) ADWPSO-DQN（创新融合算法）
     RUN_DQN = True  # ← 改为 True：使用 PSO demonstration 引导 DQN
@@ -696,7 +794,7 @@ if __name__ == "__main__":
         dqn_path=dqn_path_arr,
         dqn_metrics=dqn_metrics,
         baseline_dqn_path=base_path_arr,
-        baseline_dqn_metrics=base_metrics,
+        baseline_dqn_metrics=base_metrics if RUN_BASE_DQN else None,
         save_path=_cmp_path,
     )
     print(f"[Plot] 所有图已保存至当前目录，时间戳: {_ts}", flush=True)
